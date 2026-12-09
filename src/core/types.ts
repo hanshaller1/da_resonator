@@ -211,6 +211,8 @@ export interface ChannelAnalysers {
 }
 
 export interface EngineAPI {
+  /** name of the host the resonator runs in (PHASE plugin); missing in the app */
+  readonly embedded?: string;
   readonly params: ParamStoreAPI;
   readonly meters: MeterBusAPI;
   readonly sources: readonly SourceInfo[];

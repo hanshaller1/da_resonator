@@ -548,6 +548,9 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private dDlyL = 0;
   private dDlyR = 0;
 
+  /** released by a host (PHASE plugin); the app never sends 'dispose' */
+  private disposed = false;
+
   constructor(options?: unknown) {
     super(options);
     const fs = this.fs;
@@ -595,6 +598,11 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.applyParams(this.mod.eff, true);
     this.updateCoefs();
     this.bTapCur.set(this.bTap);
+
+    // a host (the PHASE plugin) hands over its first messages at construction, so an offline render
+    // starts with them from the first sample; the app sends them over the port as before
+    const init = (options as { processorOptions?: { init?: unknown } } | undefined)?.processorOptions?.init;
+    if (Array.isArray(init)) for (const m of init) this.onMessage(m as any);
 
     this.port.onmessage = (e) => this.onMessage(e.data as any);
     this.port.postMessage({ type: 'ready' });
@@ -644,6 +652,11 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         break;
       case 'midiClock':
         if (typeof msg.ev === 'number' && typeof msg.t === 'number') this.mod.pushClock(msg.ev, msg.t);
+        break;
+      case 'dispose':
+        // a host (PHASE plugin) releases the instance: stop processing
+        this.disposed = true;
+        this.port.onmessage = null;
         break;
       case 'wobble': {
         // ch 0 = L and R, 1 = L, 2 = R; a release lets go of both channels of the band
@@ -1247,6 +1260,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
+    if (this.disposed) return false;
     const out = outputs[0];
     if (!out || out.length === 0) return true;
     const outL = out[0];

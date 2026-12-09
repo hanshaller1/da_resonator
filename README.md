@@ -14,6 +14,15 @@ npm run build:single   # dist-single/index.html (alles in einer Datei)
 npm run test:dsp       # Offline-Tests der DSP (Frequenzen, Stabilität, Performance)
 ```
 
+## Als Plugin in PHASE
+
+`npm run build:plugin` erzeugt mit esbuild `phasefx/da-resonator.phasefx.js`: ein in sich geschlossenes Effekt-Plugin für PHASE (Plugin-API v1 mit Erweiterung 1.1). Es enthält den Worklet-Code, die Instanz (derselbe Kern wie die App: `ParamStore`, `ModController`, `StateHub`, ohne Oberfläche) und die komplette Oberfläche als Dokument. PHASE spielt es im festen Resonator-Slot seines Masters (nach der Summe mit den Sends und Mono-Bass, vor dem Limiter) und zeigt die Oberfläche in einem eigenen Fenster.
+
+- Der Zustand ist das Snapshot-Format der Presets; PHASE speichert ihn mit dem Projekt, Undo inklusive. Die Oberfläche spricht nie direkt mit dem Audio-Knoten, sondern nur über das Host-Objekt von PHASE (`src/plugin/hostEngine.ts`).
+- Quelle, Audio-Eingang und MIDI gehören dort PHASE; die Clock folgt dem Projekttempo und startet mit dem Transport. Presets, die im Fenster gespeichert werden, liegen im Browser-Speicher von PHASE, nicht in dem der App.
+- In der App selbst ändert sich nichts: Der Worklet-Name, die Startnachrichten über `processorOptions` und das `embedded`-Feld der Engine greifen nur im Plugin.
+- Dateien: `src/plugin/plugin.ts` (Manifest, Regler im PHASE-Slot), `src/plugin/instance.ts` (Instanz), `src/plugin/hostEngine.ts` und `src/plugin/ui.ts` (Oberfläche), `scripts/build-plugin.mjs`.
+
 ## Architektur
 
 ```

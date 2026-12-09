@@ -1,7 +1,9 @@
 /** Messages between main thread and the resonator AudioWorklet. */
 import type { ModConfig } from './mod/rules';
 
-export const WORKLET_NAME = 'erica-resonator';
+/** PHASE (effect plugin) registers the worklet under a name of its own, prepended to the worklet code */
+declare const PHASEFX_PROCESSOR: string | undefined;
+export const WORKLET_NAME = typeof PHASEFX_PROCESSOR === 'string' ? PHASEFX_PROCESSOR : 'erica-resonator';
 
 /** main -> worklet */
 export type ToWorklet =

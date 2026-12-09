@@ -10,6 +10,7 @@
     "typecheck": "tsc",
     "test:dsp": "node scripts/dsp-test.mjs",
     "build:artifact": "npm run build:single && node scripts/make-artifact.mjs",
+    "build:plugin": "node scripts/build-plugin.mjs",
     "test:mod": "node scripts/mod-test.mjs",
     "test": "node scripts/run-all-tests.mjs"
   },

@@ -379,6 +379,11 @@ export function buildHeader(engine: EngineAPI, theme: ThemeController, notify: N
     powerLabel.textContent = txt.label;
     powerSub.textContent = st === 'running' ? formatSampleRate(engine.sampleRate) : '';
     power.title = txt.title;
+    // inside a host (PHASE) the host starts the audio and feeds the resonator
+    if (engine.embedded) {
+      powerLabel.textContent = st === 'running' ? `IN ${engine.embedded}` : `${engine.embedded}: AUDIO OFF`;
+      power.title = st === 'running' ? `The resonator runs in ${engine.embedded}` : `Start audio in ${engine.embedded}`;
+    }
     toggleClass(document.documentElement, 'audio-running', st === 'running');
   };
   syncState(engine.state);
@@ -419,7 +424,7 @@ export function buildHeader(engine: EngineAPI, theme: ThemeController, notify: N
       h('div', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'DA RESONATOR')),
     ),
     presets,
-    h('div', { class: 'hdr-transport' }, power, h('div', { class: 'hdr-source' }, source, play, levelWrap), t.fileInput),
+    h('div', { class: 'hdr-transport' }, power, h('div', { class: 'hdr-source', style: engine.embedded ? 'display: none' : undefined }, source, play, levelWrap), t.fileInput),
     h('div', { class: 'hdr-actions' }, bypass.el, panic, themeBtn),
   );
 
