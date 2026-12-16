@@ -74,9 +74,13 @@ export interface ClockView {
   live: boolean;
 }
 
-/** INT moves while it is on and audio runs */
+/** INT moves while it is on and audio runs; inside a host (PHASE) the host's clock drives it, so tempo and run state come from the readout */
 function intView(engine: EngineAPI): ClockView {
   const p = engine.params;
+  if (engine.embedded) {
+    const live = engine.state === 'running';
+    return { bpm: live && engine.mod.bpm > 0 ? engine.mod.bpm : p.get('clock.bpm'), beats: engine.mod.beats, running: live && engine.mod.running, live };
+  }
   const on = engine.midi.intClockOn;
   return { bpm: p.get('clock.bpm'), beats: engine.mod.beats, running: on && p.get('clock.run') >= 0.5, live: on && engine.state === 'running' };
 }
@@ -279,6 +283,10 @@ export function clockState(engine: EngineAPI, which: ClockName): { text: string;
   const stand = other ? `${which === 'int' ? 'MIDI' : 'INT'} stands in` : 'all stand still';
   if (which === 'int') {
     if (!on.int) return { text: `Off · ${stand}`, led: 'off' };
+    if (engine.embedded) {
+      const run = intView(engine).running;
+      return { text: `Follows ${engine.embedded} · ${run ? 'running' : 'stopped'}${live ? '' : ' (start audio)'}`, led: run ? 'on' : 'wait' };
+    }
     const run = engine.params.get('clock.run') >= 0.5;
     return { text: `On · ${run ? 'running' : 'stopped'}${live ? '' : ' (start audio)'}`, led: run && live ? 'on' : 'wait' };
   }
@@ -312,12 +320,12 @@ export function clockInfo(engine: EngineAPI): HTMLElement {
     const el = h('div', { class: 'cfg-row clk-info-row' }, led, h('span', { class: 'cfg-key' }, label), bpm, h('span', { class: 'cfg-grow' }), beatLeds(engine, which));
     return { which, led, bpm, el };
   };
-  const rows = [row('int', 'INT'), row('midi', 'MIDI')];
+  const rows = [row('int', engine.embedded ?? 'INT'), row('midi', 'MIDI')];
   const src = h('span', { class: 'cfg-instate clk-info-src' });
   let last = '';
   frameLoop.add(() => {
     const on = clocksOn(engine.midi);
-    const iv = p.get('clock.bpm');
+    const iv = engine.embedded ? intView(engine).bpm : p.get('clock.bpm');
     const mv = clockView(engine, 'midi');
     const s = midiClockSourceText(engine);
     const key = `${on.int}|${on.midi}|${iv.toFixed(1)}|${mv.bpm.toFixed(1)}|${mv.live}|${s}`;
@@ -410,5 +418,13 @@ export function intClockControls(engine: EngineAPI): { tempo: HTMLElement; run: 
     flash(reset);
   });
 
+  // inside a host (PHASE) the host's clock sets tempo and transport: TEMPO, RUN and TAP have no say
+  if (engine.embedded) {
+    for (const el of [tempo.el, run.el, tap]) {
+      el.inert = true;
+      el.style.opacity = '0.38';
+      el.title = `Set by ${engine.embedded}: the resonator follows its tempo and transport`;
+    }
+  }
   return { tempo: tempo.el, run: run.el, tap, reset };
 }
