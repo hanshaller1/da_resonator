@@ -139,7 +139,6 @@ import {
   faderDbToNorm,
   faderNormToDb,
   fbKnobFactor,
-  feedbackTapGain,
   paramIndex,
   resKnobShape,
   resKnobWeight,
@@ -167,7 +166,7 @@ import { bandFilterLevels, bandFilterOpen } from './modules/bandFilter';
 import { filterKeyCutoff } from './modules/filter';
 import type { ModConfig } from '../shared/mod/rules';
 import { SRC_DYN0 } from '../shared/mod/sources';
-import { MAX_BLOCK, ModEngine } from './ModEngine';
+import { MAX_BLOCK, ModEngine, TAP_LEFT, TAP_MONO, TAP_RIGHT } from './ModEngine';
 
 /* ---------- minimal AudioWorkletGlobalScope typings ---------- */
 interface WorkletPort {
@@ -323,6 +322,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   // smoothed globals (current / target)
   private gCur = new Float64Array(NUM_GS);
   private gTgt = new Float64Array(NUM_GS);
+  private gMoving = new Uint8Array(NUM_GS);
   // smoothed per slot (band × channel): linear fader gain, fb amount, res
   private bGainCur = new Float64Array(NS);
   private bGainTgt = new Float64Array(NS);
@@ -426,6 +426,11 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private cG = new Float64Array(NS); // prewarped integrator gain g = tan(π f / fs)
   private cLastF = new Float64Array(NS); // f, q the coefficients were computed for
   private cLastQ = new Float64Array(NS);
+  private lastRes = new Float64Array(NS).fill(NaN);
+  private nominalQ = new Float64Array(NS);
+  // The notch uses the exact frequency even when the band keeps its previous coefficients.
+  private warpF = new Float64Array(NS).fill(NaN);
+  private warpG = new Float64Array(NS);
   // filter state per slot
   private ic1 = new Float64Array(NS);
   private ic2 = new Float64Array(NS);
@@ -457,11 +462,13 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private faDcY = new Float64Array(2);
   private faRet = new Float64Array(2);
   private faLpA = 0;
+  private lastTone: number | undefined;
   private dcR: number;
 
   private subCount = 0;
 
   // meters
+  private monitorReadout = true; // standalone readouts also drive pool and preset morph timing
   private meterInterval: number;
   private meterCount = 0;
   private mInPk = new Float64Array(2);
@@ -554,7 +561,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   constructor(options?: unknown) {
     super(options);
     const fs = this.fs;
-    this.mod = new ModEngine(fs, (m) => this.port.postMessage(m));
+    const clonesReadout = typeof MessagePort !== 'undefined' && this.port instanceof MessagePort;
+    this.mod = new ModEngine(fs, (m) => this.port.postMessage(m), clonesReadout);
     for (let b = 0; b < NB; b++) this.iDynAmt.push(paramIndex(`band${b}.dyn`));
     for (let b = 0; b < NB; b++) this.iBfLock.push(paramIndex(`filterBand.lock${b}`));
     for (let b = 0; b < NB; b++) {
@@ -643,6 +651,9 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       case 'meterRate':
         if (typeof msg.hz === 'number' && msg.hz > 0) this.meterInterval = Math.max(1, Math.round(this.fs / msg.hz));
         break;
+      case 'monitorReadout':
+        this.setMonitorReadout(msg.on === true);
+        break;
       case 'clockOn':
         this.mod.setClockOn(msg.int !== false, msg.midi === true);
         break;
@@ -676,6 +687,21 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         break;
       }
     }
+  }
+
+  private setMonitorReadout(on: boolean) {
+    if (this.monitorReadout === on) return;
+    this.monitorReadout = on;
+    // Discard the partial meter window when the last monitor goes away.
+    this.meterCount = 0;
+    this.mInPk.fill(0);
+    this.mOutPk.fill(0);
+    this.mBandSq.fill(0);
+    this.mBandSqL.fill(0);
+    this.mBandSqR.fill(0);
+    this.mGr.fill(0);
+    this.mLvl.fill(0);
+    this.mHot = false;
   }
 
   /** per-param smoothing speed: modulated params follow faster */
@@ -971,7 +997,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     for (let b = 0; b < NB; b++) {
       const pk = dPk[b];
       dPk[b] = 0;
-      if (pk > mLvl[b]) mLvl[b] = pk;
+      if (this.monitorReadout && pk > mLvl[b]) mLvl[b] = pk;
       let tgt = 0;
       if (pk > thrP) {
         if (cut) {
@@ -1004,7 +1030,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       const gc = dl ? ring[rowL + b] : gcNow;
       const gcR = dr ? ring[rowR + b] : gcNow;
       dGc[b] = gc;
-      if (gc * gc > mGr[b] * mGr[b]) mGr[b] = gc;
+      if (this.monitorReadout && gc * gc > mGr[b] * mGr[b]) mGr[b] = gc;
       // land exactly on the previous target (so "no change" is exactly 1), then glide to the new one
       const g0 = dGTgt[b];
       const g1 = gc > 1e-6 || gc < -1e-6 ? Math.exp(-gc * LN_GAIN_PER_DB) : 1;
@@ -1177,10 +1203,16 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         const lr = (this.lyrResCur[i] += (this.lyrRes[i] - this.lyrResCur[i]) * this.lyrResA);
         let r = this.bResCur[i] + (fbMode ? 0 : kb) + lr;
         r = r < 0 ? 0 : r > 1 ? 1 : r;
-        const qNom = Q_MIN * Math.exp(r * Q_RANGE_LN);
+        if (r !== this.lastRes[i]) {
+          this.lastRes[i] = r;
+          const qNom = Q_MIN * Math.exp(r * Q_RANGE_LN);
+          this.nominalQ[i] = qNom;
+          const makeup = resonanceMakeup(qNom);
+          this.bMakeup[i] = makeup;
+          this.bTap[i] = Math.min(1, makeup); // feedbackTapGain(qNom) with the same makeup
+        }
+        const qNom = this.nominalQ[i];
         this.bFbExcess[i] = 0.15 + 0.03 * qNom + (this.pReserve ? PROTO_EXC_ADD : 0);
-        this.bMakeup[i] = resonanceMakeup(qNom);
-        this.bTap[i] = feedbackTapGain(qNom);
         // flush denormal-range state
         if (Math.abs(this.ic1[i]) < 1e-25) this.ic1[i] = 0;
         if (Math.abs(this.ic2[i]) < 1e-25) this.ic2[i] = 0;
@@ -1194,21 +1226,26 @@ class ResonatorProcessor extends AudioWorkletProcessor {
 
         let f = BAND_FREQS[b] * (1 + an * (this.tolF[i] + this.driftCur[i]));
         if (f > fMax) f = fMax;
-        if (nAmt > 0) {
-          const ng = Math.tan((Math.PI * f) / fs);
-          const na1 = 1 / (1 + ng * (ng + nk));
-          this.nA1[i] = na1;
-          this.nA2[i] = ng * na1;
-          this.nA3[i] = ng * ng * na1;
-          this.nK[i] = nk;
-        }
         const q = qNom * (1 + an * this.tolQ[i]);
         // skip when nothing moved meaningfully (< 1e-5 relative ≈ 0.02 cent)
-        if (Math.abs(f - this.cLastF[i]) < 1e-5 * f && Math.abs(q - this.cLastQ[i]) < 1e-5 * q) continue;
+        const keepBand = Math.abs(f - this.cLastF[i]) < 1e-5 * f && Math.abs(q - this.cLastQ[i]) < 1e-5 * q;
+        if (keepBand && nAmt <= 0) continue;
+        if (f !== this.warpF[i]) {
+          this.warpF[i] = f;
+          this.warpG[i] = Math.tan((Math.PI * f) / fs);
+        }
+        const g = this.warpG[i];
+        if (nAmt > 0) {
+          const na1 = 1 / (1 + g * (g + nk));
+          this.nA1[i] = na1;
+          this.nA2[i] = g * na1;
+          this.nA3[i] = g * g * na1;
+          this.nK[i] = nk;
+        }
+        if (keepBand) continue;
         this.cLastF[i] = f;
         this.cLastQ[i] = q;
         const k = 1 / q;
-        const g = Math.tan((Math.PI * f) / fs);
         const a1 = 1 / (1 + g * (g + k));
         const a2 = g * a1;
         this.cA1[i] = a1;
@@ -1218,8 +1255,12 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         this.cG[i] = g;
       }
     }
-    const fc = Math.min(Math.exp(this.gCur[S_TONE]), fMax);
-    this.faLpA = 1 - Math.exp((-2 * Math.PI * fc) / fs);
+    const tone = this.gCur[S_TONE];
+    if (tone !== this.lastTone) {
+      this.lastTone = tone;
+      const fc = Math.min(Math.exp(tone), fMax);
+      this.faLpA = 1 - Math.exp((-2 * Math.PI * fc) / fs);
+    }
   }
 
   /** ANALOG drive settings for analog an (> 0.5) */
@@ -1289,10 +1330,11 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     if (rawR) preR.set(rawR.subarray(0, n)); else preR.fill(0);
     mod.preFilter.process(preL, preR, n, mod.ctx);
     const inL = preL, inR = preR;
+    const neededTaps = mod.neededTaps;
+    const inMask = neededTaps[TAP_IN], resMask = neededTaps[TAP_RES_OUT], outMask = neededTaps[TAP_OUT];
     const taps = mod.taps;
     const tapIn = taps[TAP_IN], tapRes = taps[TAP_RES_OUT], tapOut = taps[TAP_OUT];
-    // per channel taps, only while a follower listens to L or R
-    const lrTaps = mod.lrTaps, tapsL = mod.tapsL, tapsR = mod.tapsR;
+    const tapsL = mod.tapsL, tapsR = mod.tapsR;
     const tapInL = tapsL[TAP_IN], tapResL = tapsL[TAP_RES_OUT], tapOutL = tapsL[TAP_OUT];
     const tapInR = tapsR[TAP_IN], tapResR = tapsR[TAP_RES_OUT], tapOutR = tapsR[TAP_OUT];
 
@@ -1318,6 +1360,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     let inPk0 = mInPk[0], inPk1 = mInPk[1], outPk0 = mOutPk[0], outPk1 = mOutPk[1];
     let mHot = this.mHot;
     let faLpA = this.faLpA;
+    const monitorReadout = this.monitorReadout;
     const meterInterval = this.meterInterval;
     // band dynamics: everything below is skipped while they are idle
     const dynAct = this.dynLive;
@@ -1331,9 +1374,28 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     // settled, the per-slot values are computed once per coefficient update (see bandsSettled)
     let glide = !this.bandsSettled();
     let needPre = true;
+    // Targets and global smoothing coefficients stay fixed for this block. A Float64 fixed
+    // point (including the sign of zero) stays fixed under every subsequent step.
+    const gMoving = this.gMoving;
+    let gMovingCount = 0;
+    for (let j = 0; j < NUM_GS; j++) {
+      const current = gCur[j];
+      const next = current + (gTgt[j] - current) * gA[j];
+      if (!Object.is(next, current)) gMoving[gMovingCount++] = j;
+    }
+    const pFaPre = this.pInput, noiseScale = this.pNoise ? PROTO_NOISE_X : 1;
+    let lastAnalog: number | undefined;
+    let satInv = 0, bias = 0, tb = 0, satNorm = 0, noiseAmp = 0, nlDamp = 0;
+    let lastSpread: number | undefined;
+    let gOddL = 0, gOddR = 0, sideG = 0;
+    let lastClassicSpread: number | undefined;
+    let cg = 1, icg = 1;
     for (let s = 0; s < n; s++) {
       /* --- parameter smoothing (per sample) --- */
-      for (let j = 0; j < NUM_GS; j++) gCur[j] += (gTgt[j] - gCur[j]) * gA[j];
+      for (let k = 0; k < gMovingCount; k++) {
+        const j = gMoving[k];
+        gCur[j] += (gTgt[j] - gCur[j]) * gA[j];
+      }
       if (glide) {
         for (let i = 0; i < NS; i++) {
           bGainCur[i] += (bGainTgt[i] - bGainCur[i]) * bGainA[i];
@@ -1375,23 +1437,26 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       /* --- input stage (per channel) --- */
       const dryL = inL[s];
       const dryR = inR[s];
-      tapIn[s] = 0.5 * (dryL + dryR);
-      if (lrTaps) {
-        tapInL[s] = dryL;
-        tapInR[s] = dryR;
+      if (inMask & TAP_MONO) tapIn[s] = 0.5 * (dryL + dryR);
+      if (inMask & TAP_LEFT) tapInL[s] = dryL;
+      if (inMask & TAP_RIGHT) tapInR[s] = dryR;
+      if (monitorReadout) {
+        const aL = Math.abs(dryL), aR = Math.abs(dryR);
+        if (aL > inPk0) inPk0 = aL;
+        if (aR > inPk1) inPk1 = aR;
       }
-      const aL = Math.abs(dryL), aR = Math.abs(dryR);
-      if (aL > inPk0) inPk0 = aL;
-      if (aR > inPk1) inPk1 = aR;
 
       // analog saturator: L*(tanh(u+b) - tanh(b)) / (1 - tanh²b), u = x/L
-      const pFaPre = this.pInput;
-      const satL = pFaPre ? PROTO_IN_RAIL - 0.3 * an : 2.5 - an;
-      const satInv = 1 / satL;
-      const bias = 0.15 * an;
-      const tb = fastTanh(bias);
-      const satNorm = satL / (1 - tb * tb);
-      const noiseAmp = NOISE_FLOOR + NOISE_ANALOG * an * (this.pNoise ? PROTO_NOISE_X : 1);
+      if (!Object.is(an, lastAnalog)) {
+        lastAnalog = an;
+        const satL = pFaPre ? PROTO_IN_RAIL - 0.3 * an : 2.5 - an;
+        satInv = 1 / satL;
+        bias = 0.15 * an;
+        tb = fastTanh(bias);
+        satNorm = satL / (1 - tb * tb);
+        noiseAmp = NOISE_FLOOR + NOISE_ANALOG * an * noiseScale;
+        nlDamp = NL_DAMP * an;
+      }
       let sL = (fastTanh((dryL * inGain + (pFaPre ? faRet[0] : 0)) * satInv + bias) - tb) * satNorm;
       let sR = (fastTanh((dryR * inGain + (pFaPre ? faRet[1] : 0)) * satInv + bias) - tb) * satNorm;
       // ANALOG drive: upper half of the knob
@@ -1425,18 +1490,24 @@ class ResonatorProcessor extends AudioWorkletProcessor {
 
       /* --- spread gains (ODD/EVEN: right of centre odd bands → L, even → R; left of centre mirrored) --- */
       const spr = gCur[S_SPREAD];
-      const sprA = spr < 0 ? -spr : spr;
-      const th = sprA * QUARTER_PI;
-      const gNear = SQRT2 * Math.cos(QUARTER_PI - th); // gain on the side the band moves to
-      const gFar = SQRT2 * Math.sin(QUARTER_PI - th);
-      const gOddL = spr < 0 ? gFar : gNear; // odd bands (1-based); even bands get the mirror
-      const gOddR = spr < 0 ? gNear : gFar;
-      const sideG = 1 - sprA;
-      const nlDamp = NL_DAMP * an;
+      if (!Object.is(spr, lastSpread)) {
+        lastSpread = spr;
+        const sprA = spr < 0 ? -spr : spr;
+        const th = sprA * QUARTER_PI;
+        const gNear = SQRT2 * Math.cos(QUARTER_PI - th); // gain on the side the band moves to
+        const gFar = SQRT2 * Math.sin(QUARTER_PI - th);
+        gOddL = spr < 0 ? gFar : gNear; // odd bands (1-based); even bands get the mirror
+        gOddR = spr < 0 ? gNear : gFar;
+        sideG = 1 - sprA;
+      }
       // CLASSIC spread (crossfaded while the function switches): R × cg, L / cg
       const cl = gCur[S_CLASSIC];
-      const cg = cl > 1e-6 ? Math.exp(spr * CLASSIC_K) : 1;
-      const icg = 1 / cg;
+      const classicSpread = cl > 1e-6 ? spr : undefined;
+      if (!Object.is(classicSpread, lastClassicSpread)) {
+        lastClassicSpread = classicSpread;
+        cg = classicSpread === undefined ? 1 : Math.exp(classicSpread * CLASSIC_K);
+        icg = 1 / cg;
+      }
 
       let wetL = 0, wetR = 0;
       let sumL = 0, sumR = 0; // band sums without ODD/EVEN panning (for CLASSIC)
@@ -1525,7 +1596,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
               // limiter acts on the amplified loop signal, so the fed-back level stays ≤ BAND_CLIP_L
               const u = fbMag * e * BAND_CLIP_INV;
               const cg = pLoop ? protoLoopGain(fbg * yPrev[i]) : 1 / Math.sqrt(1 + u * u);
-              if (cg < 0.8 && fbMag > HOT_LOOP_GAIN) hot = true;
+              if (monitorReadout && cg < 0.8 && fbMag > HOT_LOOP_GAIN) hot = true;
               ge = fbg * cg;
             }
             // delay-free solve: y = k*v1 = P + B*v0, v0 = x + ge*y
@@ -1590,7 +1661,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
           const ef = envF[ch];
           const ul = ef * COMMON_CLIP_INV;
           let sc = pLoop ? protoLoopGain(ef) : 1 / Math.sqrt(1 + ul * ul);
-          if (sc < 0.8) hot = true;
+          if (monitorReadout && sc < 0.8) hot = true;
           let d = sc * sWB;
           if (d > COMMON_D_MAX) {
             sc *= COMMON_D_MAX / d;
@@ -1643,16 +1714,16 @@ class ResonatorProcessor extends AudioWorkletProcessor {
           yL *= bMakeupCur[iL];
           yR *= bMakeupCur[iR];
         }
-        mBandSq[b] += 0.5 * (yL * yL + yR * yR);
-        taps[TAP_BAND0 + b][s] = 0.5 * (yL + yR);
-        if (lrTaps) {
-          tapsL[TAP_BAND0 + b][s] = yL;
-          tapsR[TAP_BAND0 + b][s] = yR;
-        }
         sumL += yL;
         sumR += yR;
         // ODD/EVEN spread: mid panned, side faded
         const m = 0.5 * (yL + yR);
+        const tap = TAP_BAND0 + b, mask = neededTaps[tap];
+        if (mask) {
+          if (mask & TAP_MONO) taps[tap][s] = m;
+          if (mask & TAP_LEFT) tapsL[tap][s] = yL;
+          if (mask & TAP_RIGHT) tapsR[tap][s] = yR;
+        }
         const d = 0.5 * (yL - yR) * sideG;
         let oL: number, oR: number;
         if ((b & 1) === 0) {
@@ -1666,10 +1737,13 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         wetL += oL;
         wetR += oR;
         // meters: the band in L and R as it leaves, with the CLASSIC share mixed in like below
-        oL += (yL * icg - oL) * cl;
-        oR += (yR * cg - oR) * cl;
-        mBandSqL[b] += oL * oL;
-        mBandSqR[b] += oR * oR;
+        if (monitorReadout) {
+          mBandSq[b] += 0.5 * (yL * yL + yR * yR);
+          oL += (yL * icg - oL) * cl;
+          oR += (yR * cg - oR) * cl;
+          mBandSqL[b] += oL * oL;
+          mBandSqR[b] += oR * oR;
+        }
       }
       // CLASSIC spread: R up and L down right of centre (crossfaded while the function switches)
       if (cl > 1e-6) {
@@ -1677,11 +1751,9 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         wetR += (sumR * cg - wetR) * cl;
       }
 
-      tapRes[s] = 0.5 * (wetL + wetR);
-      if (lrTaps) {
-        tapResL[s] = wetL;
-        tapResR[s] = wetR;
-      }
+      if (resMask & TAP_MONO) tapRes[s] = 0.5 * (wetL + wetR);
+      if (resMask & TAP_LEFT) tapResL[s] = wetL;
+      if (resMask & TAP_RIGHT) tapResR[s] = wetR;
       if (dynAna) this.dynAnalyse(dynIn ? sL : wetL, dynIn ? sR : wetR);
       if (dynAct) {
         if (++dSub >= DYN_SUB) dSub = 0;
@@ -1708,13 +1780,13 @@ class ResonatorProcessor extends AudioWorkletProcessor {
           const r0 = faG0 * h0;
           const u0 = r0 * FBALL_CLIP_INV;
           faRet[0] = r0 / Math.sqrt(1 + u0 * u0);
-          if (u0 * u0 > 0.5) hot = true;
+          if (monitorReadout && u0 * u0 > 0.5) hot = true;
         } else faRet[0] = 0;
         if (faG1 > 1e-6 || faG1 < -1e-6) {
           const r1 = faG1 * h1;
           const u1 = r1 * FBALL_CLIP_INV;
           faRet[1] = r1 / Math.sqrt(1 + u1 * u1);
-          if (u1 * u1 > 0.5) hot = true;
+          if (monitorReadout && u1 * u1 > 0.5) hot = true;
         } else faRet[1] = 0;
         if (!Number.isFinite(faLp[0] + faLp[1] + h0 + h1)) {
           faLp.fill(0); faDcX.fill(0); faDcY.fill(0); faRet.fill(0);
@@ -1741,29 +1813,29 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     const postR = outR ?? scratchR;
     if (!outR) scratchR.set(outL.subarray(0, n));
     const filtered = mod.postFilter.process(outL, postR, n, mod.ctx);
-    for (let s = 0; s < n; s++) {
+    if (filtered || outMask || monitorReadout) for (let s = 0; s < n; s++) {
       let l = outL[s], r = postR[s];
       if (filtered) {
         // the filter may push past the ceiling again
         if (l > 0.8 || l < -0.8 || l !== l) l = outL[s] = l === l ? safetyClip(l) : 0;
         if (r > 0.8 || r < -0.8 || r !== r) r = postR[s] = r === r ? safetyClip(r) : 0;
       }
-      tapOut[s] = 0.5 * (l + r);
-      if (lrTaps) {
-        tapOutL[s] = l;
-        tapOutR[s] = r;
+      if (outMask & TAP_MONO) tapOut[s] = 0.5 * (l + r);
+      if (outMask & TAP_LEFT) tapOutL[s] = l;
+      if (outMask & TAP_RIGHT) tapOutR[s] = r;
+      if (monitorReadout) {
+        const pL = Math.abs(l), pR = Math.abs(r);
+        if (pL > outPk0) outPk0 = pL;
+        if (pR > outPk1) outPk1 = pR;
       }
-      const pL = Math.abs(l), pR = Math.abs(r);
-      if (pL > outPk0) outPk0 = pL;
-      if (pR > outPk1) outPk1 = pR;
     }
     this.dynOnCur = dynOn;
     this.dSub = dSub;
     this.dynEndBlock();
-    mod.endBlock();
+    mod.endBlock(monitorReadout);
 
-    mc += n;
-    if (mc >= meterInterval) {
+    if (monitorReadout) mc += n;
+    if (monitorReadout && mc >= meterInterval) {
       mInPk[0] = inPk0; mInPk[1] = inPk1; mOutPk[0] = outPk0; mOutPk[1] = outPk1;
       this.postMeters(mc, mHot);
       mc = 0; inPk0 = inPk1 = outPk0 = outPk1 = 0; mHot = false;

@@ -26,6 +26,7 @@ import { EXT_MAX_AHEAD, ExtClock } from './extClock';
 const HOST_AHEAD = 2;
 
 export const MAX_BLOCK = 128;
+export const TAP_MONO = 1, TAP_LEFT = 2, TAP_RIGHT = 4;
 const READOUT_SEC = 1 / 60;
 
 type Step = () => void;
@@ -83,9 +84,11 @@ export class ModEngine {
   readonly taps: Float32Array[] = [];
   readonly tapsL: Float32Array[] = [];
   readonly tapsR: Float32Array[] = [];
-  /** a follower that is on listens to L or R: the worklet fills tapsL / tapsR this block */
+  /** Tap/channel pairs that enabled envelope followers will read after this audio pass. */
+  readonly neededTaps = new Uint8Array(NUM_TAPS);
+  /** at least one enabled follower selects a per-channel readout */
   lrTaps = false;
-  private efCh: { on: number; ch: number }[] = [];
+  private efTaps: { on: number; tap: number; ch: number }[] = [];
   readonly preFilter = new FilterStage('filterPre');
   readonly postFilter = new FilterStage('filterPost');
   /** band scanner (CLK MOD → SCAN): runs after the graph, so every source has its value of this block */
@@ -101,19 +104,23 @@ export class ModEngine {
   private cfg: ModConfig = { routes: [], triggers: [] };
   private readoutEvery: number;
   private readoutCount = 0;
+  private readoutPairs = new Float32Array(0);
   private iBpm = paramIndex('clock.bpm');
   private iRun = paramIndex('clock.run');
   private beatTrig = TRIGGER_OUT_BY_ID['clock.beat'].index;
   private midiBeatTrig = TRIGGER_OUT_BY_ID['clock.midiBeat'].index;
   readonly ctx: BlockCtx;
 
-  constructor(readonly fs: number, private post: (m: ModReadout) => void) {
+  // Only enable reuse when post synchronously clones its payload (the worklet's MessagePort).
+  constructor(readonly fs: number, private post: (m: ModReadout) => void, private reuseReadout = false) {
     for (let t = 0; t < NUM_TAPS; t++) {
       this.taps.push(new Float32Array(MAX_BLOCK));
       this.tapsL.push(new Float32Array(MAX_BLOCK));
       this.tapsR.push(new Float32Array(MAX_BLOCK));
     }
-    for (let n = 1; n <= NUM_EFS; n++) this.efCh.push({ on: paramIndex(`ef${n}.on`), ch: paramIndex(`ef${n}.ch`) });
+    for (let n = 1; n <= NUM_EFS; n++) {
+      this.efTaps.push({ on: paramIndex(`ef${n}.on`), tap: paramIndex(`ef${n}.tap`), ch: paramIndex(`ef${n}.ch`) });
+    }
     for (let t = 0; t < NUM_TRIGGER_OUTS; t++) this.trigTargets.push([]);
     const add = (id: string, dsp: SourceDsp) =>
       this.sources.set(id, { dsp, onIdx: paramIndex(`${id}.on`), srcIdx: SOURCE_BY_ID[id].index, clkIdx: PARAM_BY_ID[`${id}.clk`]?.index ?? -1, wasOn: false });
@@ -346,9 +353,19 @@ export class ModEngine {
     for (let k = 0; k < this.steps.length; k++) this.steps[k]();
     this.ctx.clock = this.usesMidi(this.scanClk) ? this.midiClock : this.clock;
     this.scan.update(this.ctx, this.srcVals);
-    let lr = false;
-    for (const f of this.efCh) if (this.eff[f.on] >= 0.5 && this.eff[f.ch] >= 0.5) lr = true;
-    this.lrTaps = lr;
+    this.neededTaps.fill(0);
+    this.lrTaps = false;
+    for (const f of this.efTaps) {
+      if (!(this.eff[f.on] >= 0.5)) continue;
+      // Match EnvFollowerDsp.analyse, including the fallback for out-of-range selections.
+      let tap = Math.round(this.eff[f.tap]);
+      if (!(tap >= 0)) tap = 0;
+      else if (tap >= NUM_TAPS) tap = NUM_TAPS - 1;
+      const channel = this.eff[f.ch];
+      const ch = Math.round(channel);
+      this.neededTaps[tap] |= ch === 1 ? TAP_LEFT : ch === 2 ? TAP_RIGHT : TAP_MONO;
+      if (channel >= 0.5) this.lrTaps = true;
+    }
   }
 
   /** the master clock (hardware: internal or MIDI): INT, or MIDI while INT is off */
@@ -357,18 +374,24 @@ export class ModEngine {
   }
 
   /** after the audio pass: analysers + UI readout */
-  endBlock(): void {
+  endBlock(report = true): void {
     for (const s of this.sources.values()) if (s.dsp.analyse && this.eff[s.onIdx] >= 0.5) s.dsp.analyse(this.ctx);
     if (++this.readoutCount >= this.readoutEvery) {
       this.readoutCount = 0;
-      const mod = new Float32Array(this.routeDsts.length * 2);
+      if (!report) return;
+      const length = this.routeDsts.length * 2;
+      let mod: Float32Array;
+      if (this.reuseReadout) {
+        if (this.readoutPairs.length !== length) this.readoutPairs = new Float32Array(length);
+        mod = this.readoutPairs;
+      } else mod = new Float32Array(length);
       this.routeDsts.forEach((i, k) => {
         mod[2 * k] = i;
         mod[2 * k + 1] = toNorm(PARAMS[i], this.eff[i]);
       });
       const c = this.clock;
       const m = this.midiClock;
-      this.post({ type: 'mod', src: this.srcVals.slice(), mod, beats: c.beats, bpm: c.bpm, run: c.running ? 1 : 0, midiBeats: m.beats, midiBpm: m.bpm, midiRun: m.running ? 1 : 0 });
+      this.post({ type: 'mod', src: this.reuseReadout ? this.srcVals : this.srcVals.slice(), mod, beats: c.beats, bpm: c.bpm, run: c.running ? 1 : 0, midiBeats: m.beats, midiBpm: m.bpm, midiRun: m.running ? 1 : 0 });
     }
   }
 

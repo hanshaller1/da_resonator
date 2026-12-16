@@ -81,6 +81,7 @@ export function create(context: BaseAudioContext, options: CreateOptions) {
   const input = new GainNode(context, { channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers' });
   // the first messages at construction: an export renders the state from its first sample
   const init: ToWorklet[] = [
+    { type: 'monitorReadout', on: false },
     { type: 'params', values: baseValues() },
     { type: 'modConfig', config: mod.routing.config() },
     { type: 'clockOn', int: true, midi: false },
@@ -118,8 +119,13 @@ export function create(context: BaseAudioContext, options: CreateOptions) {
   const live = typeof AudioContext !== 'undefined' && context instanceof AudioContext;
   const monitor = {
     subscribe(listener: (m: unknown) => void) {
-      listeners.add(listener);
-      return () => void listeners.delete(listener);
+      const receive = (m: unknown) => listener(m);
+      const first = listeners.size === 0;
+      listeners.add(receive);
+      if (first) post({ type: 'monitorReadout', on: true });
+      return () => {
+        if (listeners.delete(receive) && listeners.size === 0) post({ type: 'monitorReadout', on: false });
+      };
     },
     analysers() {
       if (!analysers && node) {

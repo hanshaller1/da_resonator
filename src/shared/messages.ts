@@ -12,6 +12,7 @@ export type ToWorklet =
   | { type: 'clockReset' } // internal clock to beat 0, phases of the LFOs / clock mods on it to 0
   | { type: 'reset' } // clear all filter / feedback state (panic)
   | { type: 'meterRate'; hz: number } // meter frames per second (default 30)
+  | { type: 'monitorReadout'; on: boolean } // embedded instance: meter and modulation display frames
   | { type: 'clockOn'; int: boolean; midi: boolean } // which clocks are on (a clock that is off stands still)
   | { type: 'hostClock'; on: boolean } // inside PHASE: midiClock events drive the internal clock
   | { type: 'midiClock'; ev: number; t: number; beats?: number } // MIDI clock event (dsp/extClock.ts MIDI_TICK …) at AudioContext time t; with Start / Continue optionally the beat of the next tick

@@ -27,13 +27,12 @@ export interface BlockCtx {
   clock: ClockState;
   /**
    * Mono tap buffers (EF_TAPS order, shared/paramdefs/modules.ts): input after the pre filter,
-   * each band after its fader, resonator wet sum, final output. Filled during the audio pass,
-   * so update() sees the previous block and analyse() sees the current one.
+   * each band after its fader, resonator wet sum, final output. The audio pass fills the
+   * taps that enabled followers read in analyse().
    */
   taps: Float32Array[];
   /**
-   * The same taps per channel (L, R), filled only while a follower that is on listens to L or R
-   * (ModEngine.lrTaps); otherwise they hold stale samples.
+   * The same taps per channel (L, R). Unselected tap/channel pairs hold stale samples.
    */
   tapsL: Float32Array[];
   tapsR: Float32Array[];
