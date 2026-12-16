@@ -13,7 +13,8 @@ export type ToWorklet =
   | { type: 'reset' } // clear all filter / feedback state (panic)
   | { type: 'meterRate'; hz: number } // meter frames per second (default 30)
   | { type: 'clockOn'; int: boolean; midi: boolean } // which clocks are on (a clock that is off stands still)
-  | { type: 'midiClock'; ev: number; t: number } // MIDI clock event (dsp/extClock.ts MIDI_TICK …) at AudioContext time t
+  | { type: 'hostClock'; on: boolean } // inside PHASE: midiClock events drive the internal clock
+  | { type: 'midiClock'; ev: number; t: number; beats?: number } // MIDI clock event (dsp/extClock.ts MIDI_TICK …) at AudioContext time t; with Start / Continue optionally the beat of the next tick
   | { type: 'note'; note: number } // MIDI note on (band filter KEY Note)
   | { type: 'wobble'; band: number; ch: 0 | 1 | 2; on: boolean; depth?: number }; // FB function key held / let go (ch 0 = L and R, 1 = L, 2 = R; depth = ± fader travel 0..0.5)
 

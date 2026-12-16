@@ -608,7 +608,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.port.postMessage({ type: 'ready' });
   }
 
-  private onMessage(msg: { type: string; values?: Float32Array; hz?: number; config?: ModConfig; int?: boolean; midi?: boolean; ev?: number; t?: number; band?: number; ch?: number; on?: boolean; depth?: number; note?: number }) {
+  private onMessage(msg: { type: string; values?: Float32Array; hz?: number; config?: ModConfig; int?: boolean; midi?: boolean; ev?: number; t?: number; beats?: number; band?: number; ch?: number; on?: boolean; depth?: number; note?: number }) {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
       case 'params':
@@ -651,7 +651,10 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         if (typeof msg.note === 'number' && msg.note >= 0 && msg.note <= 127) this.bfNote = msg.note;
         break;
       case 'midiClock':
-        if (typeof msg.ev === 'number' && typeof msg.t === 'number') this.mod.pushClock(msg.ev, msg.t);
+        if (typeof msg.ev === 'number' && typeof msg.t === 'number') this.mod.pushClock(msg.ev, msg.t, typeof msg.beats === 'number' ? msg.beats : undefined);
+        break;
+      case 'hostClock':
+        this.mod.setHostClock(msg.on === true);
         break;
       case 'dispose':
         // a host (PHASE plugin) releases the instance: stop processing

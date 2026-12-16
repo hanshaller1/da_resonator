@@ -37,7 +37,7 @@ const SNAP_BEATS = 0.5;
 export const EXT_BPM_MIN = 20;
 export const EXT_BPM_MAX = 300;
 /** events further ahead than this are taken as due now (a broken time mapping) */
-const MAX_AHEAD = 0.2;
+export const EXT_MAX_AHEAD = 0.2;
 const QUEUE_MAX = 1024;
 
 export class ExtClock {
@@ -69,7 +69,11 @@ export class ExtClock {
   private ringHead = 0;
   private qEv: number[] = [];
   private qT: number[] = [];
+  /** with Start / Continue: the position of the next tick in beats (NaN = none) */
+  private qB: number[] = [];
   private qHead = 0;
+  /** events further ahead than this count as due now; a host clock (PHASE) plans further ahead */
+  maxAhead = EXT_MAX_AHEAD;
 
   /** start over from a position and tempo (switching from the internal clock) */
   reset(phase: number, bpm: number): void {
@@ -85,7 +89,7 @@ export class ExtClock {
     this.ringN = 0;
     this.ringHead = 0;
     this.lastTick = -Infinity;
-    this.qEv.length = this.qT.length = 0;
+    this.qEv.length = this.qT.length = this.qB.length = 0;
     this.qHead = 0;
   }
 
@@ -95,8 +99,8 @@ export class ExtClock {
     this.base = this.tick >= 0 ? -this.tick / PPQ : 0;
   }
 
-  /** queue an event at time t (seconds, AudioContext time) */
-  push(ev: number, t: number): void {
+  /** queue an event at time t (seconds, AudioContext time); Start / Continue may name the beat of the next tick */
+  push(ev: number, t: number, beats = NaN): void {
     if (!Number.isFinite(t) || ev < MIDI_TICK || ev > MIDI_STOP) return;
     if (this.qEv.length - this.qHead >= QUEUE_MAX) return;
     // in time order (a changed OFFSET can stamp a new event before queued ones)
@@ -104,6 +108,7 @@ export class ExtClock {
     while (i > this.qHead && this.qT[i - 1] > t) i--;
     this.qEv.splice(i, 0, ev);
     this.qT.splice(i, 0, t);
+    this.qB.splice(i, 0, beats);
   }
 
   /** tempo over the last n ticks (newest at time t) */
@@ -116,7 +121,7 @@ export class ExtClock {
     return Math.max(GAP_SEC, (GAP_TICKS * 60) / (this.bpm * PPQ));
   }
 
-  private apply(ev: number, t: number): void {
+  private apply(ev: number, t: number, beats: number): void {
     switch (ev) {
       case MIDI_TICK: {
         const pause = !(t - this.lastTick <= this.gap());
@@ -143,13 +148,17 @@ export class ExtClock {
         this.armed = true;
         this.tick = -1;
         this.tickT = NaN;
-        this.base = 0;
-        this.phase = 0;
+        this.base = this.phase = Number.isFinite(beats) ? beats : 0;
         this.started = true;
         break;
       case MIDI_CONTINUE:
         this.transport = 'run';
         this.armed = true;
+        // a known position (Song Position, PHASE): the next tick lands on it
+        if (Number.isFinite(beats)) {
+          this.base = beats - (this.tick + 1) / PPQ;
+          this.phase = beats;
+        }
         break;
       case MIDI_STOP:
         this.transport = 'stop';
@@ -166,14 +175,15 @@ export class ExtClock {
     const qe = this.qEv, qt = this.qT;
     while (this.qHead < qe.length) {
       let t = qt[this.qHead];
-      if (t > t1 + MAX_AHEAD) t = t1; // far ahead: the time mapping is off, take it as due now
+      if (t > t1 + this.maxAhead) t = t1; // far ahead: the time mapping is off, take it as due now
       else if (t > t1) break; // due in a later block (OFFSET delays events)
-      this.apply(qe[this.qHead], t);
+      this.apply(qe[this.qHead], t, this.qB[this.qHead]);
       this.qHead++;
     }
     if (this.qHead > 256 || this.qHead === qe.length) {
       qe.splice(0, this.qHead);
       qt.splice(0, this.qHead);
+      this.qB.splice(0, this.qHead);
       this.qHead = 0;
     }
     const started = this.started;

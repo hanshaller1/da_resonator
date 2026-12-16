@@ -20,7 +20,10 @@ import { FilterStage } from './modules/filter';
 import { LfoDsp } from './modules/lfo';
 import { BandScanner } from './modules/scan';
 import type { BlockCtx, ClockState, SourceDsp } from './modules/types';
-import { ExtClock } from './extClock';
+import { EXT_MAX_AHEAD, ExtClock } from './extClock';
+
+/** PHASE plans its clock up to about 0.3 s ahead (lookahead + output buffer) */
+const HOST_AHEAD = 2;
 
 export const MAX_BLOCK = 128;
 const READOUT_SEC = 1 / 60;
@@ -69,6 +72,12 @@ export class ModEngine {
    */
   private intOn = true;
   private midiOn = false;
+  /**
+   * Inside PHASE: the host's sequencer clock (MIDI clock events with positions) drives the internal
+   * clock. It then follows PHASE's tempo, Start, Stop and Continue; TEMPO and RUN have no say.
+   * Only a live host turns it on; an export runs the internal clock at PHASE's tempo from beat 0.
+   */
+  private hostClock = false;
   /** time at the end of the current block (seconds; AudioContext time in the worklet) */
   private time = 0;
   readonly taps: Float32Array[] = [];
@@ -273,13 +282,18 @@ export class ModEngine {
 
   private advanceClock(): void {
     const c = this.clock;
-    c.bpm = this.eff[this.iBpm];
-    c.running = this.intOn && this.eff[this.iRun] >= 0.5;
-    c.beatsPrev = c.beats;
-    if (c.running) c.beats += (this.ctx.dt * c.bpm) / 60;
+    if (this.hostClock) {
+      // PHASE Start: beat 1, the sources on the internal clock start over
+      if (this.ext.advance(c, this.time, this.ctx.dt)) this.resetSources(false);
+    } else {
+      c.bpm = this.eff[this.iBpm];
+      c.running = this.intOn && this.eff[this.iRun] >= 0.5;
+      c.beatsPrev = c.beats;
+      if (c.running) c.beats += (this.ctx.dt * c.bpm) / 60;
+    }
     if (Math.floor(c.beats) !== Math.floor(c.beatsPrev)) this.ctx.fire(this.beatTrig);
     const m = this.midiClock;
-    if (this.midiOn) {
+    if (this.midiOn && !this.hostClock) {
       // MIDI Start: beat 1, the sources on the MIDI clock start over
       if (this.ext.advance(m, this.time, this.ctx.dt)) this.resetSources(true);
     } else {
@@ -302,8 +316,16 @@ export class ModEngine {
   }
 
   /** a MIDI clock event (extClock.ts MIDI_TICK …) at time t on the block time line */
-  pushClock(ev: number, t: number): void {
-    if (this.midiOn) this.ext.push(ev, t);
+  pushClock(ev: number, t: number, beats?: number): void {
+    if (this.midiOn || this.hostClock) this.ext.push(ev, t, beats ?? NaN);
+  }
+
+  /** PHASE's clock drives the internal clock from its current position and tempo on */
+  setHostClock(on: boolean): void {
+    if (on === this.hostClock) return;
+    this.hostClock = on;
+    this.ext.reset(this.clock.beats, on ? this.eff[this.iBpm] : this.midiClock.bpm);
+    this.ext.maxAhead = on ? HOST_AHEAD : EXT_MAX_AHEAD;
   }
 
   /** time at the end of the last block */
@@ -358,6 +380,12 @@ export class ModEngine {
 
   /** RESET of the internal clock: beat 1, the sources on it start over (the MIDI clock restarts with MIDI Start) */
   resetClock(): void {
+    if (this.hostClock) {
+      // RESET while PHASE drives the clock: beat 1 from here, the transport carries on
+      this.ext.rewind();
+      this.resetSources(false);
+      return;
+    }
     this.clock.beats = this.clock.beatsPrev = 0;
     this.resetSources(false);
   }

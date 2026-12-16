@@ -1,5 +1,5 @@
 /**
- * da_resonator as a PHASE effect plugin (PHASE plugin API v1 with extension 1.1): the instance
+ * da_resonator as a PHASE effect plugin (PHASE plugin API v1 with extensions 1.1 and 1.4): the instance
  * PHASE creates per audio context. The same core as the app (ParamStore, ModController, StateHub)
  * runs without an interface here and drives the same worklet; PHASE owns the state (a snapshot in
  * the format of the presets) and hands every change over with setState().
@@ -8,6 +8,7 @@ import { ModController } from '../core/ModController';
 import { ParamStore } from '../core/ParamStore';
 import { StateHub } from '../core/state';
 import type { EngineSnapshot } from '../core/types';
+import { MIDI_CONTINUE, MIDI_START, MIDI_STOP, MIDI_TICK } from '../dsp/extClock';
 import type { FromWorklet, ToWorklet } from '../shared/messages';
 import { NUM_BANDS, PARAM_BY_ID, bandParamId, bandParamIdR } from '../shared/params';
 
@@ -18,6 +19,9 @@ export interface CreateOptions {
   state?: unknown;
   tempo?: number;
 }
+
+/** PHASE's clock statuses (MIDI clock bytes) as the events of dsp/extClock.ts */
+const CLOCK_EVENTS: Record<number, number> = { 0xf8: MIDI_TICK, 0xfa: MIDI_START, 0xfb: MIDI_CONTINUE, 0xfc: MIDI_STOP };
 
 /** a snapshot with every param of this version (defaults for the missing ones) */
 export function defaultSnapshot(): EngineSnapshot {
@@ -133,6 +137,8 @@ export function create(context: BaseAudioContext, options: CreateOptions) {
   };
 
   let alignTimer: ReturnType<typeof setTimeout> | undefined;
+  /** PHASE's clock arrives (extension 1.4) and drives the internal clock */
+  let hostClock = false;
   return {
     input,
     output: node,
@@ -149,9 +155,26 @@ export function create(context: BaseAudioContext, options: CreateOptions) {
     /** transport start: the clock (and the LFOs and clock mods on it) start on beat 1 */
     align(at: number) {
       if (alignTimer !== undefined) clearTimeout(alignTimer);
+      // PHASE's clock brings its Start sample-accurately itself
+      if (hostClock) return;
       const wait = live ? Math.max(0, at - context.currentTime) * 1000 : 0;
       if (wait < 1) post({ type: 'clockReset' });
       else alignTimer = setTimeout(() => post({ type: 'clockReset' }), wait);
+    },
+    /**
+     * Extension 1.4: PHASE's sequencer clock (live only). From the first event on it drives the
+     * internal clock: tempo, Start, Stop and Continue with position as PHASE plays them.
+     */
+    clock(status: number, at: number, beats?: number) {
+      const ev = CLOCK_EVENTS[status];
+      if (ev === undefined || !live || !Number.isFinite(at)) return;
+      if (!hostClock) {
+        hostClock = true;
+        if (alignTimer !== undefined) clearTimeout(alignTimer);
+        alignTimer = undefined;
+        post({ type: 'hostClock', on: true });
+      }
+      post(typeof beats === 'number' && Number.isFinite(beats) ? { type: 'midiClock', ev, t: at, beats } : { type: 'midiClock', ev, t: at });
     },
     setState(state: unknown) {
       apply(state);
