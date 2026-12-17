@@ -120,7 +120,7 @@
  *                coefficients (and the smoothed resonance feeding them) are updated every 32 samples, and only
  *                when centre/Q moved by > 1e-5 relative. Toggles (fbAllOn, bypass) are linear 10 ms crossfades.
  */
-import { WORKLET_NAME } from '../shared/messages';
+import { WORKLET_NAME, type MeterFrame } from '../shared/messages';
 import {
   BAND_FREQS,
   FB_ALL_LOOP_MAX,
@@ -151,6 +151,8 @@ import {
   DYN_GATE_DB,
   DYN_GATE_FADE_DB,
   DYN_RDLY_MAX_MS,
+  EF_DELAY_MAX_MS,
+  EF_HOLD_MAX_MS,
   BAND_FILTER_KEY_NOTE,
   BAND_FILTER_RES_SHIFT,
   DYN_SRC_BAND,
@@ -212,6 +214,9 @@ const TOL_Q = 0.05;
 const DRIFT_AMT = 0.0015;
 const NOISE_ANALOG = 1.6e-5 * Math.sqrt(3); // uniform noise with RMS ≈ -96 dBFS at analog = 1
 const NOISE_FLOOR = 1e-9;
+const SILENT_INPUT = 1e-7;
+const SILENT_OUTPUT = 1e-6;
+const MIN_QUIET_SEC = 0.1;
 const SQRT2 = Math.SQRT2;
 const QUARTER_PI = Math.PI / 4;
 const HALF_PI = Math.PI / 2;
@@ -302,6 +307,47 @@ const CLASSIC_K = (SPREAD_CLASSIC_DB / 20) * Math.LN10;
 const TAU_SLOW = 0.02;
 const TAU_FAST = 0.003;
 
+function channelPeak(channels: Float32Array[] | undefined, limit: number): number {
+  let peak = 0;
+  if (!channels) return peak;
+  for (let c = 0; c < channels.length; c++) {
+    const channel = channels[c];
+    for (let i = 0; i < channel.length; i++) {
+      const a = Math.abs(channel[i]);
+      if (!(a <= limit)) return Infinity;
+      if (a > peak) peak = a;
+    }
+  }
+  return peak;
+}
+
+function copyChannel(target: Float32Array, source: Float32Array | null, n: number) {
+  if (!source) target.fill(0);
+  else if (source.length <= n) target.set(source);
+  else for (let i = 0; i < n; i++) target[i] = source[i];
+}
+
+function noiseStep(s: number): number {
+  s ^= s << 13;
+  s ^= s >>> 17;
+  return (s ^ (s << 5)) >>> 0;
+}
+
+function applyNoiseJump(state: number, jump: Uint32Array): number {
+  let next = 0;
+  for (let bits = state; bits !== 0; bits &= bits - 1) next ^= jump[31 - Math.clz32(bits & -bits)];
+  return next >>> 0;
+}
+
+// Xorshift is linear over bits. Precompute powers of two to skip the two noise draws per sample.
+const NOISE_JUMPS: Uint32Array[] = [];
+for (let draws = 1; draws <= 2 * MAX_BLOCK; draws *= 2) {
+  const prior = NOISE_JUMPS[NOISE_JUMPS.length - 1];
+  const jump = new Uint32Array(32);
+  for (let bit = 0; bit < jump.length; bit++) jump[bit] = prior ? applyNoiseJump(prior[bit], prior) : noiseStep(1 << bit);
+  NOISE_JUMPS.push(jump);
+}
+
 class ResonatorProcessor extends AudioWorkletProcessor {
   private fs = sampleRate;
   private mod: ModEngine;
@@ -376,6 +422,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private iCurve = paramIndex('reso.curve');
   private iWeight = paramIndex('reso.weight');
   private iSpreadMode = paramIndex('reso.spread');
+  private readonly smoothSlots = [G.inputGain, G.analog, G.resOffset, G.fbAll, G.fbAllTone, G.spread, G.mix, G.mix, G.outputGain, I_FBALL_R, this.iSpreadMode];
+  private readonly bandFilterModSlots = [this.iBfType, this.iBfCut, this.iBfSlope, this.iBfWidth, this.iBfDepth, this.iBfOffset, this.iBfRofs, this.iBfKey, this.iBfPeak, this.iBfResAmt];
   private iProto = ['proto.loop', 'proto.reserve', 'proto.input', 'proto.build', 'proto.spread', 'proto.notch', 'proto.noise'].map((id) => paramIndex(id));
   private pLoop = false;
   private pReserve = false;
@@ -478,6 +526,17 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private mBandSqL = new Float64Array(NB);
   private mBandSqR = new Float64Array(NB);
   private mHot = false;
+  private readonly clonesReadout: boolean;
+  private readonly meterFrame: { type: 'meters' } & MeterFrame = {
+    type: 'meters', inPeak: [0, 0], outPeak: [0, 0],
+    bands: new Float32Array(NB), bandsL: new Float32Array(NB), bandsR: new Float32Array(NB),
+    dynGR: new Float32Array(NB), dynLvl: new Float32Array(NB),
+    scanDb: new Float32Array(NS), scanPos: [-1, -1], hot: false,
+  };
+  private readonly sleepOnSilence: boolean;
+  private quietSamples = 0;
+  private quietWindow = 0;
+  private sleeping = false;
 
   // band dynamics (see header). Param indices, looked up once.
   private iDynOn = paramIndex('dyn.on');
@@ -561,8 +620,10 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   constructor(options?: unknown) {
     super(options);
     const fs = this.fs;
-    const clonesReadout = typeof MessagePort !== 'undefined' && this.port instanceof MessagePort;
-    this.mod = new ModEngine(fs, (m) => this.port.postMessage(m), clonesReadout);
+    const config = (options as { processorOptions?: { init?: unknown; sleepOnSilence?: boolean } } | undefined)?.processorOptions;
+    this.sleepOnSilence = config?.sleepOnSilence === true;
+    this.clonesReadout = this.sleepOnSilence || (typeof MessagePort !== 'undefined' && this.port instanceof MessagePort);
+    this.mod = new ModEngine(fs, (m) => this.port.postMessage(m), this.clonesReadout);
     for (let b = 0; b < NB; b++) this.iDynAmt.push(paramIndex(`band${b}.dyn`));
     for (let b = 0; b < NB; b++) this.iBfLock.push(paramIndex(`filterBand.lock${b}`));
     for (let b = 0; b < NB; b++) {
@@ -609,7 +670,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
 
     // a host (the PHASE plugin) hands over its first messages at construction, so an offline render
     // starts with them from the first sample; the app sends them over the port as before
-    const init = (options as { processorOptions?: { init?: unknown } } | undefined)?.processorOptions?.init;
+    const init = config?.init;
     if (Array.isArray(init)) for (const m of init) this.onMessage(m as any);
 
     this.port.onmessage = (e) => this.onMessage(e.data as any);
@@ -693,6 +754,10 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     if (this.monitorReadout === on) return;
     this.monitorReadout = on;
     // Discard the partial meter window when the last monitor goes away.
+    this.clearMeters();
+  }
+
+  private clearMeters() {
     this.meterCount = 0;
     this.mInPk.fill(0);
     this.mOutPk.fill(0);
@@ -712,8 +777,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     const slowSub = 1 - Math.exp(-SUB / (TAU_SLOW * fs));
     const fastSub = 1 - Math.exp(-SUB / (TAU_FAST * fs));
     const m = this.mod.modulated;
-    const slotParam = [G.inputGain, G.analog, G.resOffset, G.fbAll, G.fbAllTone, G.spread, G.mix, G.mix, G.outputGain, I_FBALL_R, this.iSpreadMode];
-    for (let j = 0; j < NUM_GS; j++) this.gA[j] = m[slotParam[j]] ? fast : slow;
+    for (let j = 0; j < NUM_GS; j++) this.gA[j] = m[this.smoothSlots[j]] ? fast : slow;
     for (let i = 0; i < NS; i++) {
       this.bGainA[i] = m[this.iGain[i]] || this.lyrFast ? fast : slow;
       this.bFbA[i] = m[this.iFb[i]] ? fast : slow;
@@ -723,7 +787,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     const fastDyn = 1 - Math.exp(-DYN_SUB / (TAU_FAST * fs));
     this.dSmA = m[this.iDynThr] || m[this.iDynRatio] || m[this.iDynRange] ? fastDyn : slowDyn;
     for (let b = 0; b < NB; b++) this.dAmtA[b] = m[this.iDynAmt[b]] ? fastDyn : slowDyn;
-    this.bfModulated = [this.iBfType, this.iBfCut, this.iBfSlope, this.iBfWidth, this.iBfDepth, this.iBfOffset, this.iBfRofs, this.iBfKey, this.iBfPeak, this.iBfResAmt].some((i) => m[i] === 1);
+    this.bfModulated = false;
+    for (let j = 0; j < this.bandFilterModSlots.length; j++) this.bfModulated ||= m[this.bandFilterModSlots[j]] === 1;
     this.lyrResA = fastSub;
   }
 
@@ -1112,14 +1177,16 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       this.bResTgt[i] = clamp(p[this.iRes[i]], 0, 1);
       this.bFbTgt[i] = clamp(p[this.iFb[i]], 0, 1);
     }
-    if (snap) {
-      this.gCur.set(t);
-      this.bGainCur.set(this.bGainTgt);
-      this.bResCur.set(this.bResTgt);
-      this.bFbCur.set(this.bFbTgt);
-      this.fbOnCur.set(this.fbOnTgt);
-      this.bypCur = this.bypTgt;
-    }
+    if (snap) this.snapParams();
+  }
+
+  private snapParams() {
+    this.gCur.set(this.gTgt);
+    this.bGainCur.set(this.bGainTgt);
+    this.bResCur.set(this.bResTgt);
+    this.bFbCur.set(this.bFbTgt);
+    this.fbOnCur.set(this.fbOnTgt);
+    this.bypCur = this.bypTgt;
   }
 
   /**
@@ -1174,7 +1241,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   }
 
   /** recompute SVF + tone coefficients from smoothed values; also advance drift */
-  private updateCoefs() {
+  private updateCoefs(advanceDrift = true) {
     const fs = this.fs;
     const an = this.gCur[S_ANALOG];
     // RESONANCE knob through its curve; per band weighted. RES mode shifts RES, FEEDBACK mode scales feedback,
@@ -1217,12 +1284,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         if (Math.abs(this.ic1[i]) < 1e-25) this.ic1[i] = 0;
         if (Math.abs(this.ic2[i]) < 1e-25) this.ic2[i] = 0;
         // slow drift: random target every 1..4 s, slewed
-        this.driftTimer[i] -= dt;
-        if (this.driftTimer[i] <= 0) {
-          this.driftTimer[i] = 1 + 3 * this.rng();
-          this.driftTgt[i] = (this.rng() * 2 - 1) * DRIFT_AMT;
-        }
-        this.driftCur[i] += (this.driftTgt[i] - this.driftCur[i]) * driftSlew;
+        if (advanceDrift) this.driftStep(i, dt, driftSlew);
 
         let f = BAND_FREQS[b] * (1 + an * (this.tolF[i] + this.driftCur[i]));
         if (f > fMax) f = fMax;
@@ -1263,6 +1325,15 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     }
   }
 
+  private driftStep(i: number, dt: number, slew: number) {
+    this.driftTimer[i] -= dt;
+    if (this.driftTimer[i] <= 0) {
+      this.driftTimer[i] = 1 + 3 * this.rng();
+      this.driftTgt[i] = (this.rng() * 2 - 1) * DRIFT_AMT;
+    }
+    this.driftCur[i] += (this.driftTgt[i] - this.driftCur[i]) * slew;
+  }
+
   /** ANALOG drive settings for analog an (> 0.5) */
   private setDrive(an: number): void {
     this.drvAn = an;
@@ -1293,14 +1364,134 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   }
 
   private noise(): number {
-    let s = this.noiseState;
-    s ^= s << 13;
-    s >>>= 0;
-    s ^= s >>> 17;
-    s ^= s << 5;
-    s >>>= 0;
-    this.noiseState = s;
-    return s / 2147483648 - 1;
+    this.noiseState = noiseStep(this.noiseState);
+    return this.noiseState / 2147483648 - 1;
+  }
+
+  /** Seconds of quiet required, or Infinity when the signal path cannot safely idle. */
+  private silenceWindow(inputPeak: number): number {
+    const cur = this.gCur, tgt = this.gTgt;
+    const analog = Math.max(cur[S_ANALOG], tgt[S_ANALOG]);
+    // The global loop includes the faders and dynamics. Its oscillation edge depends on the patch.
+    if ((this.fbOnCur[0] || this.fbOnTgt[0]) && (cur[S_FBALL] || tgt[S_FBALL])) return Infinity;
+    if ((this.fbOnCur[1] || this.fbOnTgt[1]) && (cur[S_FBALLR] || tgt[S_FBALLR])) return Infinity;
+    const fbMode = this.knobMode === RES_KNOB_FEEDBACK;
+    const knob = resKnobShape(tgt[S_RESOFF], this.knobCurve);
+    const knobCur = resKnobShape(cur[S_RESOFF], this.knobCurve);
+    let bandMemory = 0, wetGain = 0, wetTail = 0;
+    for (let b = 0; b < NB; b++) {
+      const factor = Math.max(Math.abs(this.bFbFactor[b]), fbMode
+        ? Math.max(Math.abs(fbKnobFactor(knob * this.kW[b])), Math.abs(fbKnobFactor(knobCur * this.kW[b]))) : 1);
+      let gain = 0, tail = 0;
+      for (let ch = 0; ch < 2; ch++) {
+        const i = b * 2 + ch;
+        const fb = Math.max(this.bFbCur[i], this.bFbTgt[i]) * factor;
+        // COMMON couples all the band and fader gains. A local feedback amount cannot prove it stable.
+        if (this.fbRoute !== 0 && fb > 0) return Infinity;
+        if (fb >= BAND_FB_EDGE) return Infinity;
+        const u = fb * BAND_FB_SLOPE;
+        let loop = this.pBuild ? 1 - Math.pow(10, (-PROTO_TAPER_DB * u) / 20) + u * PROTO_TAPER_END : u;
+        if (this.pSpread) loop *= 1 + PROTO_TOL * analog * Math.max(0, this.protoTol[i]);
+        if (loop >= 1) return Infinity;
+        const q = this.cLastQ[i];
+        const f = this.cLastF[i];
+        bandMemory = Math.max(bandMemory, (4 * q) / (Math.PI * f * (1 - loop)));
+        const level = Math.max(this.bGainCur[i], this.bGainTgt[i]);
+        const makeup = Math.max(this.bMakeupCur[i], this.bMakeup[i]);
+        // Leave headroom for coherent peaks, including spread and a band currently masked by its fader.
+        gain = Math.max(gain, (4 * level * makeup) / (1 - loop));
+        tail = Math.max(tail, (Math.abs(this.ic1[i]) + Math.abs(this.ic2[i])) * Math.max(1, level) * makeup * this.cK[i] * 2);
+      }
+      wetGain += gain;
+      wetTail += tail;
+    }
+    const p = this.mod.eff;
+    const pre = this.mod.preFilter, post = this.mod.postFilter;
+    const preGain = pre.silenceGain(p), postGain = post.silenceGain(p);
+    const outGain = Math.max(cur[S_OUT], tgt[S_OUT]);
+    const spread = Math.max(Math.abs(cur[S_SPREAD]), Math.abs(tgt[S_SPREAD]));
+    const panGain = SQRT2 * Math.cos(QUARTER_PI * (1 - spread));
+    const wet = Math.max(cur[S_WET], tgt[S_WET]) * Math.max(panGain, Math.exp(spread * CLASSIC_K)) * outGain;
+    const dry = Math.max(1, Math.max(cur[S_DRY], tgt[S_DRY]) * outGain);
+    const noise = NOISE_FLOOR + NOISE_ANALOG * analog * (this.pNoise ? PROTO_NOISE_X : 1);
+    const inGain = Math.max(cur[S_IN], tgt[S_IN]);
+    // Samples within the input tolerance can still be audible after a large gain or resonant boost.
+    const drive = analog > 0.5 ? 32 : 1;
+    const signalBound = postGain * (noise * wetGain * wet + inputPeak * preGain * (dry + drive * inGain * wetGain * wet));
+    if (!(signalBound < SILENT_OUTPUT * 0.5)) return Infinity;
+    const notch = this.notchD !== 0 || (this.pNotch && knob < 0);
+    let notchTail = 0;
+    if (notch) for (let i = 0; i < NS; i++) notchTail += Math.abs(this.nC1[i]) + Math.abs(this.nC2[i]);
+    const filterTail = pre.silenceTail() * preGain * (dry + drive * inGain * wetGain * wet) + post.silenceTail();
+    if (!(signalBound + postGain * (filterTail + wetTail * Math.max(1, wet) + notchTail * wetGain * wet) < SILENT_OUTPUT)) return Infinity;
+    if (this.dynLive) {
+      if (this.dCorr > SETTLE_EPS) return Infinity;
+      for (let b = 0; b < NB; b++) {
+        if (!(Math.abs(this.dGr[b]) <= SETTLE_EPS) || this.dGTgt[b] !== 1 || this.dGRTgt[b] !== 1) return Infinity;
+      }
+    }
+    // The ring capacity covers a delay change while the count runs. These are control buffers,
+    // but delayed gains and EF triggers can still reveal or regenerate a quiet tail through modulation.
+    const dynMemory = this.dynLive ? (this.dRingLen * DYN_SUB) / this.fs : 0;
+    const efMemory = this.mod.hasActiveFollowers() ? (EF_DELAY_MAX_MS + EF_HOLD_MAX_MS) * 0.001 + (2 * MAX_BLOCK) / this.fs : 0;
+    const notchMemory = notch ? (4 * NB * PROTO_NOTCH_Q1) / (Math.PI * BAND_FREQS[0]) : 0;
+    return MIN_QUIET_SEC + bandMemory + pre.silenceMemory(p) + post.silenceMemory(p) + notchMemory + dynMemory + efMemory;
+  }
+
+  private enterSleep() {
+    this.sleeping = true;
+    this.resetState();
+    this.mod.preFilter.state.fill(0);
+    this.mod.postFilter.state.fill(0);
+    this.nC1.fill(0);
+    this.nC2.fill(0);
+    this.drvU.fill(0);
+    if (this.dynLive) {
+      this.dRing.fill(0);
+      this.dCorr = 0;
+      this.dGc.fill(0);
+      this.dG.fill(1);
+      this.dGR.fill(1);
+      this.dGStep.fill(0);
+      this.dGRStep.fill(0);
+      this.aS1.fill(0);
+      this.aS2.fill(0);
+      this.aY.fill(0);
+      this.fS1.fill(0);
+      this.fS2.fill(0);
+      this.mod.srcVals.fill(0, SRC_DYN0, SRC_DYN0 + NB);
+    }
+    this.clearMeters();
+  }
+
+  private advanceSleep(n: number, out: Float32Array[][]) {
+    for (let j = 0; j < out.length; j++) for (let c = 0; c < out[j].length; c++) out[j][c].fill(0);
+    const ticks = Math.floor((this.subCount + n) / SUB);
+    this.subCount = (this.subCount + n) % SUB;
+    if (this.dynLive) {
+      // One ring slot is written at the first sample of every dynamics step.
+      const steps = Math.floor((n + (this.dSub + DYN_SUB - 1) % DYN_SUB) / DYN_SUB);
+      this.dRingPos = (this.dRingPos + steps) % this.dRingLen;
+      this.dSub = (this.dSub + n) % DYN_SUB;
+    }
+    if (ticks > 0) {
+      const dt = SUB / this.fs;
+      const slew = 1 - Math.exp(-dt / 1.5);
+      for (let tick = 0; tick < ticks; tick++) for (let i = 0; i < NS; i++) this.driftStep(i, dt, slew);
+    }
+    for (let draws = n * 2, bit = 0; draws > 0; draws >>>= 1, bit++) {
+      if (draws & 1) this.noiseState = applyNoiseJump(this.noiseState, NOISE_JUMPS[bit]);
+    }
+    this.mod.preFilter.advanceSilence(this.mod.ctx);
+    this.mod.postFilter.advanceSilence(this.mod.ctx);
+    this.mod.endBlock(this.monitorReadout, true);
+    if (this.monitorReadout) {
+      this.meterCount += n;
+      if (this.meterCount >= this.meterInterval) {
+        this.postMeters(this.meterCount, false);
+        this.meterCount = 0;
+      }
+    }
   }
 
   process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
@@ -1324,11 +1515,33 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.applyDyn(mod.eff);
     this.applyLayers(mod.eff, rawL, rawR, n);
 
+    const inputPeak = this.sleepOnSilence && n > 0 ? channelPeak(inp, SILENT_INPUT) : Infinity;
+    const quietInput = inputPeak <= SILENT_INPUT;
+    const waking = this.sleeping;
+    if (waking) {
+      if (quietInput && Number.isFinite(this.silenceWindow(inputPeak))) {
+        this.advanceSleep(n, outputs);
+        return true;
+      }
+      this.sleeping = false;
+      this.quietSamples = this.quietWindow = 0;
+      this.snapParams();
+      this.lyrResCur.set(this.lyrRes);
+      this.updateCoefs(false);
+      this.bMakeupCur.set(this.bMakeup);
+      this.bTapCur.set(this.bTap);
+      this.dynOnCur = this.dynOnTgt;
+      this.dThrCur = this.dThrTgt;
+      this.dSlopeCur = this.dSlopeTgt;
+      this.dRangeCur = this.dRangeTgt;
+      this.dAmtCur.set(this.dAmtTgt);
+    }
+
     /* --- pre filter (on a copy: never write into the input buffers) --- */
     const preL = this.preL, preR = this.preR;
-    if (rawL) preL.set(rawL.subarray(0, n)); else preL.fill(0);
-    if (rawR) preR.set(rawR.subarray(0, n)); else preR.fill(0);
-    mod.preFilter.process(preL, preR, n, mod.ctx);
+    copyChannel(preL, rawL, n);
+    copyChannel(preR, rawR, n);
+    mod.preFilter.process(preL, preR, n, mod.ctx, waking);
     const inL = preL, inR = preR;
     const neededTaps = mod.neededTaps;
     const inMask = neededTaps[TAP_IN], resMask = neededTaps[TAP_RES_OUT], outMask = neededTaps[TAP_OUT];
@@ -1811,8 +2024,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     /* --- post filter, output tap, output peaks --- */
     const scratchR = this.preR; // the input copy is no longer needed: reused as right channel for mono outputs
     const postR = outR ?? scratchR;
-    if (!outR) scratchR.set(outL.subarray(0, n));
-    const filtered = mod.postFilter.process(outL, postR, n, mod.ctx);
+    if (!outR) copyChannel(scratchR, outL, n);
+    const filtered = mod.postFilter.process(outL, postR, n, mod.ctx, waking);
     if (filtered || outMask || monitorReadout) for (let s = 0; s < n; s++) {
       let l = outL[s], r = postR[s];
       if (filtered) {
@@ -1845,36 +2058,43 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.mHot = mHot;
     // extra output channels (if any) mirror the left
     for (let c = 2; c < out.length; c++) out[c].set(outL);
+    if (quietInput && channelPeak(out, SILENT_OUTPUT) < SILENT_OUTPUT) {
+      const seconds = this.silenceWindow(inputPeak);
+      if (Number.isFinite(seconds)) {
+        this.quietSamples += n;
+        this.quietWindow = Math.max(this.quietWindow, seconds * this.fs);
+        if (this.quietSamples > this.quietWindow) this.enterSleep();
+        return true;
+      }
+    }
+    this.quietSamples = this.quietWindow = 0;
     return true;
   }
 
   private postMeters(cnt: number, hot: boolean) {
-    // copied (not reused) so every frame keeps its own values, also in offline tests
-    const bands = new Float32Array(NB), bandsL = new Float32Array(NB), bandsR = new Float32Array(NB);
+    const frame = this.meterFrame;
     for (let b = 0; b < NB; b++) {
-      bands[b] = Math.sqrt(this.mBandSq[b] / cnt);
-      bandsL[b] = Math.sqrt(this.mBandSqL[b] / cnt);
-      bandsR[b] = Math.sqrt(this.mBandSqR[b] / cnt);
+      frame.bands[b] = Math.sqrt(this.mBandSq[b] / cnt);
+      frame.bandsL[b] = Math.sqrt(this.mBandSqL[b] / cnt);
+      frame.bandsR[b] = Math.sqrt(this.mBandSqR[b] / cnt);
+      frame.dynGR[b] = this.mGr[b];
+      frame.dynLvl[b] = Math.sqrt(this.mLvl[b]);
       this.mBandSq[b] = this.mBandSqL[b] = this.mBandSqR[b] = 0;
     }
-    const dynGR = new Float32Array(this.mGr);
     this.mGr.fill(0);
-    const dynLvl = new Float32Array(NB);
-    for (let b = 0; b < NB; b++) dynLvl[b] = Math.sqrt(this.mLvl[b]);
     this.mLvl.fill(0);
     const scan = this.mod.scan;
-    this.port.postMessage({
-      type: 'meters',
-      inPeak: [this.mInPk[0], this.mInPk[1]],
-      outPeak: [this.mOutPk[0], this.mOutPk[1]],
-      bands,
-      bandsL,
-      bandsR,
-      dynGR,
-      dynLvl,
-      scanDb: new Float32Array(scan.layerDb),
-      scanPos: [scan.on ? scan.lastL : -1, scan.on ? scan.lastR : -1],
-      hot,
+    frame.inPeak[0] = this.mInPk[0]; frame.inPeak[1] = this.mInPk[1];
+    frame.outPeak[0] = this.mOutPk[0]; frame.outPeak[1] = this.mOutPk[1];
+    frame.scanDb.set(scan.layerDb);
+    frame.scanPos[0] = scan.on ? scan.lastL : -1; frame.scanPos[1] = scan.on ? scan.lastR : -1;
+    frame.hot = hot;
+    // AudioWorklet's MessagePort clones synchronously. Mocks may keep the original object.
+    this.port.postMessage(this.clonesReadout ? frame : {
+      ...frame,
+      inPeak: [...frame.inPeak], outPeak: [...frame.outPeak], scanPos: [...frame.scanPos],
+      bands: frame.bands.slice(), bandsL: frame.bandsL.slice(), bandsR: frame.bandsR.slice(),
+      dynGR: frame.dynGR.slice(), dynLvl: frame.dynLvl.slice(), scanDb: frame.scanDb.slice(),
     });
   }
 }

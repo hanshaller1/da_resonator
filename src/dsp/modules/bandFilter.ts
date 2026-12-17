@@ -28,8 +28,10 @@ export function bandFilterPower(type: number, cutoff: number, slope: number, wid
   if (type === TYPE_LP) return 1 / (1 + Math.pow(x, n2));
   if (type === TYPE_HP) return 1 / (1 + Math.pow(1 / x, n2));
   const e = Math.pow(2, Math.max(0, width) / 2);
-  const bp = (y: number) => 1 / ((1 + Math.pow(1 / (e * y), n2)) * (1 + Math.pow(y / e, n2)));
-  const p = bp(x) / bp(1);
+  const bp = 1 / ((1 + Math.pow(1 / (e * x), n2)) * (1 + Math.pow(x / e, n2)));
+  const edge = 1 + Math.pow(1 / e, n2);
+  const atCutoff = 1 / (edge * edge);
+  const p = bp / atCutoff;
   return type === TYPE_BP ? p : Math.max(0, 1 - p);
 }
 

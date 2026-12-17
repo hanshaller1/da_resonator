@@ -180,10 +180,11 @@ export class ExtClock {
       this.apply(qe[this.qHead], t, this.qB[this.qHead]);
       this.qHead++;
     }
-    if (this.qHead > 256 || this.qHead === qe.length) {
-      qe.splice(0, this.qHead);
-      qt.splice(0, this.qHead);
-      this.qB.splice(0, this.qHead);
+    if (this.qHead > 0 && (this.qHead > 256 || this.qHead === qe.length)) {
+      qe.copyWithin(0, this.qHead);
+      qt.copyWithin(0, this.qHead);
+      this.qB.copyWithin(0, this.qHead);
+      qe.length = qt.length = this.qB.length = qe.length - this.qHead;
       this.qHead = 0;
     }
     const started = this.started;

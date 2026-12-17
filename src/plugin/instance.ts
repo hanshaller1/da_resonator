@@ -93,7 +93,7 @@ export function create(context: BaseAudioContext, options: CreateOptions) {
     channelCount: 2,
     channelCountMode: 'explicit',
     channelInterpretation: 'speakers',
-    processorOptions: { init },
+    processorOptions: { init, sleepOnSilence: true },
   });
   input.connect(node);
 

@@ -253,7 +253,7 @@ export class FilterStage implements AudioStage {
     this.fadeStep = SUB / (FADE_SEC * fs);
   }
 
-  process(l: Float32Array, r: Float32Array, n: number, ctx: BlockCtx): boolean {
+  process(l: Float32Array, r: Float32Array, n: number, ctx: BlockCtx, waking = false): boolean {
     const e = ctx.eff;
     const onT = e[this.iOn] >= 0.5 ? 1 : 0;
     if (onT === 0 && !this.active) return false;
@@ -295,7 +295,7 @@ export class FilterStage implements AudioStage {
     const slT = e[this.iSlope] >= 0.5 ? 1 : 0;
     const cxT = TYPE_CX[ty], cbT = TYPE_CB[ty], clT = TYPE_CL[ty];
 
-    if (!this.active) {
+    if (!this.active || waking) {
       // waking up: clear state and snap every setting (no sweep from stale values), then fade in
       this.active = true;
       this.state.fill(0);
@@ -306,12 +306,12 @@ export class FilterStage implements AudioStage {
       this.mx = mxT;
       this.sl = slT;
       this.cx = cxT; this.cb = cbT; this.cl = clT;
-      this.fade = 0;
+      this.fade = waking ? onT : 0;
       this.sp = spT;
       this.g = this.gAt(lcT - spT * HALF_LN2);
       this.gR = this.gAt(lcT + spT * HALF_LN2);
       this.k = Math.exp(-(1 - 0.5 * slT) * (LN_QMIN + resT * LN_QSPAN));
-      this.m = 0;
+      this.m = this.fade * this.mx;
       this.dg = Math.exp(dvT * DB_TO_LN);
       this.dc = driveComp(dvT);
       this.dw = dvT / FILTER_DRIVE_MAX;
@@ -461,6 +461,34 @@ export class FilterStage implements AudioStage {
     let f = Math.exp(lc);
     f = f >= FILTER_F_MIN ? (f < this.fMax ? f : this.fMax) : FILTER_F_MIN;
     return Math.tan(this.piFs * f);
+  }
+
+  /** Headroom for quiet-input and stored-state checks, including resonance, drive and both stages. */
+  silenceGain(eff: Float32Array): number {
+    if (!this.active && eff[this.iOn] < 0.5) return 1;
+    const q = filterResToQ(Math.max(this.rs, eff[this.iRes]));
+    const drive = Math.max(this.dv, eff[this.iDrive]);
+    return 8 * Math.max(1, q) * Math.exp(drive * DB_TO_LN);
+  }
+
+  silenceMemory(eff: Float32Array): number {
+    return this.active || eff[this.iOn] >= 0.5 ? (8 * filterResToQ(Math.max(this.rs, eff[this.iRes]))) / (Math.PI * FILTER_F_MIN) : 0;
+  }
+
+  silenceTail(): number {
+    if (!this.active) return 0;
+    const s = this.state;
+    return Math.max(
+      Math.abs(s[0]) + Math.abs(s[1]) + (this.bLive ? Math.abs(s[2]) + Math.abs(s[3]) : 0),
+      Math.abs(s[4]) + Math.abs(s[5]) + (this.bLive ? Math.abs(s[6]) + Math.abs(s[7]) : 0),
+    );
+  }
+
+  advanceSilence(ctx: BlockCtx): void {
+    if ((!this.active && ctx.eff[this.iOn] < 0.5) || this.env === 0) return;
+    const release = Math.max(0.001, ctx.eff[this.iEnvRel] * 0.001);
+    this.env += -this.env * (1 - Math.exp(-ctx.n / (release * ctx.fs)));
+    if (this.env < 1e-9) this.env = 0;
   }
 
   reset(): void {

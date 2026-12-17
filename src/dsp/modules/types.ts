@@ -55,7 +55,7 @@ export interface SourceDsp {
    */
   readonly valueR?: number;
   /** optional: called after the audio pass of every block (analysers read ctx.taps here) */
-  analyse?(ctx: BlockCtx): void;
+  analyse?(ctx: BlockCtx, silent?: boolean): void;
   /** panic / clock reset */
   reset(): void;
 }

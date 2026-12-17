@@ -105,6 +105,10 @@ export class ModEngine {
   private readoutEvery: number;
   private readoutCount = 0;
   private readoutPairs = new Float32Array(0);
+  private readonly readout: ModReadout = {
+    type: 'mod', src: this.srcVals, mod: this.readoutPairs,
+    beats: 0, bpm: 0, run: 0, midiBeats: 0, midiBpm: 0, midiRun: 0,
+  };
   private iBpm = paramIndex('clock.bpm');
   private iRun = paramIndex('clock.run');
   private beatTrig = TRIGGER_OUT_BY_ID['clock.beat'].index;
@@ -126,7 +130,7 @@ export class ModEngine {
       this.sources.set(id, { dsp, onIdx: paramIndex(`${id}.on`), srcIdx: SOURCE_BY_ID[id].index, clkIdx: PARAM_BY_ID[`${id}.clk`]?.index ?? -1, wasOn: false });
     for (let n = 1; n <= NUM_LFOS; n++) add(`lfo${n}`, new LfoDsp(n));
     for (let n = 1; n <= NUM_CMODS; n++) add(`cmod${n}`, new ClockModDsp(n));
-    for (let n = 1; n <= NUM_EFS; n++) add(`ef${n}`, new EnvFollowerDsp(n));
+    for (let n = 1; n <= NUM_EFS; n++) add(`ef${n}`, new EnvFollowerDsp(n, fs));
     this.readoutEvery = Math.max(1, Math.round((READOUT_SEC * fs) / MAX_BLOCK));
     const self = this;
     this.ctx = {
@@ -186,6 +190,9 @@ export class ModEngine {
     for (const l of this.trigTargets) l.length = 0;
     for (const t of cfg.triggers) this.trigTargets[t.src].push(t.dst);
     this.steps = this.compile(order);
+    if (this.reuseReadout && this.readoutPairs.length !== this.routeDsts.length * 2) {
+      this.readout.mod = this.readoutPairs = new Float32Array(this.routeDsts.length * 2);
+    }
     this.baseVersion++;
   }
 
@@ -373,25 +380,29 @@ export class ModEngine {
     return this.usesMidi(-1) ? this.midiClock : this.clock;
   }
 
+  hasActiveFollowers(): boolean {
+    for (let i = 0; i < this.neededTaps.length; i++) if (this.neededTaps[i]) return true;
+    return false;
+  }
+
   /** after the audio pass: analysers + UI readout */
-  endBlock(report = true): void {
-    for (const s of this.sources.values()) if (s.dsp.analyse && this.eff[s.onIdx] >= 0.5) s.dsp.analyse(this.ctx);
+  endBlock(report = true, silent = false): void {
+    for (const s of this.sources.values()) if (s.dsp.analyse && this.eff[s.onIdx] >= 0.5) s.dsp.analyse(this.ctx, silent);
     if (++this.readoutCount >= this.readoutEvery) {
       this.readoutCount = 0;
       if (!report) return;
-      const length = this.routeDsts.length * 2;
-      let mod: Float32Array;
-      if (this.reuseReadout) {
-        if (this.readoutPairs.length !== length) this.readoutPairs = new Float32Array(length);
-        mod = this.readoutPairs;
-      } else mod = new Float32Array(length);
-      this.routeDsts.forEach((i, k) => {
+      const mod = this.reuseReadout ? this.readoutPairs : new Float32Array(this.routeDsts.length * 2);
+      for (let k = 0; k < this.routeDsts.length; k++) {
+        const i = this.routeDsts[k];
         mod[2 * k] = i;
         mod[2 * k + 1] = toNorm(PARAMS[i], this.eff[i]);
-      });
+      }
       const c = this.clock;
       const m = this.midiClock;
-      this.post({ type: 'mod', src: this.reuseReadout ? this.srcVals : this.srcVals.slice(), mod, beats: c.beats, bpm: c.bpm, run: c.running ? 1 : 0, midiBeats: m.beats, midiBpm: m.bpm, midiRun: m.running ? 1 : 0 });
+      const frame = this.readout;
+      frame.beats = c.beats; frame.bpm = c.bpm; frame.run = c.running ? 1 : 0;
+      frame.midiBeats = m.beats; frame.midiBpm = m.bpm; frame.midiRun = m.running ? 1 : 0;
+      this.post(this.reuseReadout ? frame : { ...frame, src: this.srcVals.slice(), mod });
     }
   }
 

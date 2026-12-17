@@ -45,12 +45,13 @@ export class EnvFollowerDsp implements SourceDsp {
   private dEnv: Float64Array | null = null;
   private dGate: Uint8Array | null = null;
   private dHead = 0;
+  private dLive = false;
   private armed = true;
   // cached coefficients (recomputed only when the time / gain params move)
   private atkMs = -1; private relMs = -1; private gainDb = NaN; private fs = 0;
   private atkC = 0; private relC = 0; private gain = 1;
 
-  constructor(readonly n: number) {
+  constructor(readonly n: number, fs?: number) {
     const m = `ef${n}`;
     this.iTap = paramIndex(`${m}.tap`);
     this.iAtk = paramIndex(`${m}.attack`);
@@ -63,6 +64,13 @@ export class EnvFollowerDsp implements SourceDsp {
     this.iDelay = paramIndex(`${m}.delay`);
     this.iHold = paramIndex(`${m}.hold`);
     this.trigGate = TRIGGER_OUT_BY_ID[`${m}.gate`].index;
+    if (fs !== undefined) this.allocateDelay(fs);
+  }
+
+  private allocateDelay(fs: number) {
+    const len = Math.ceil((EF_DELAY_MAX_MS * 0.001 * fs) / MIN_BLOCK) + 2;
+    this.dEnv = new Float64Array(len);
+    this.dGate = new Uint8Array(len);
   }
 
   /** current detector envelope (linear, after gain); for tests and meters */
@@ -89,7 +97,7 @@ export class EnvFollowerDsp implements SourceDsp {
     this.fs = ctx.fs;
   }
 
-  analyse(ctx: BlockCtx): void {
+  analyse(ctx: BlockCtx, silent = false): void {
     this.coefs(ctx);
     let tap = Math.round(ctx.eff[this.iTap]);
     if (!(tap >= 0)) tap = 0;
@@ -105,7 +113,16 @@ export class EnvFollowerDsp implements SourceDsp {
     let fire = false;
     const holdN = Math.round(Math.max(0, ctx.eff[this.iHold]) * 0.001 * ctx.fs);
     let hold = this.hold;
-    for (let i = 0; i < n; i++) {
+    if (silent && n > 0) {
+      // On zero input the envelope only falls. A lowered threshold can fire on the first
+      // sample, and the gate can rearm by the last sample, including after HOLD expires.
+      const first = hold > 0 ? env : env - env * relC;
+      fire = armed && first > thrLin;
+      const held = Math.min(hold, n);
+      hold -= held;
+      env *= Math.pow(1 - relC, n - held);
+      armed = env < rearm || (armed && !fire);
+    } else for (let i = 0; i < n; i++) {
       let x = buf[i] * g;
       if (x < 0) x = -x;
       if (x > env) {
@@ -128,21 +145,19 @@ export class EnvFollowerDsp implements SourceDsp {
     this.armed = armed;
     // delay before the attack: the envelope and the gate of DLY ago
     const dly = ctx.eff[this.iDelay];
-    if (dly > 0 || this.dEnv) {
-      if (!this.dEnv || !this.dGate) {
-        const len = Math.ceil((EF_DELAY_MAX_MS * 0.001 * ctx.fs) / MIN_BLOCK) + 2;
-        this.dEnv = new Float64Array(len);
-        this.dGate = new Uint8Array(len);
-      }
-      const len = this.dEnv.length;
+    if (dly > 0 || this.dLive) {
+      if (!this.dEnv) this.allocateDelay(ctx.fs);
+      this.dLive = true;
+      const dEnv = this.dEnv!, dGate = this.dGate!;
+      const len = dEnv.length;
       const h = this.dHead;
-      this.dEnv[h] = env;
-      this.dGate[h] = fire ? 1 : 0;
+      dEnv[h] = env;
+      dGate[h] = fire ? 1 : 0;
       this.dHead = (h + 1) % len;
       const d = dly > 0 ? Math.min(len - 1, Math.round((Math.min(dly, EF_DELAY_MAX_MS) * 0.001 * ctx.fs) / ctx.n)) : 0;
       const r = (h - d + len) % len;
-      this.envOut = this.dEnv[r];
-      fire = this.dGate[r] === 1;
+      this.envOut = dEnv[r];
+      fire = dGate[r] === 1;
     } else this.envOut = env;
     if (fire) ctx.fire(this.trigGate);
   }

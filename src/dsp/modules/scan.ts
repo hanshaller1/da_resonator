@@ -80,6 +80,8 @@ export class BandScanner {
   private hVal = new Float64Array(HIST);
   private hHead = 0;
   private hCount = 0;
+  private readonly stepFractions = new Float64Array(MAX_STEPS_PER_BLOCK);
+  private readonly locked = new Uint8Array(NB);
   /** own LFO: phase in cycles, random value of the current cycle */
   private lfoPh = 0;
   private lfoSeg = 0;
@@ -110,32 +112,33 @@ export class BandScanner {
   }
 
   /** the next band to write after `pos` (locked bands skipped); −1 if all are locked */
-  private next(pos: number, dir: number, lock: (b: number) => boolean): number {
+  private next(pos: number, dir: number): number {
+    const locked = this.locked;
     if (dir === DIR_UP || dir === DIR_DOWN) {
       const d = dir === DIR_UP ? 1 : -1;
       const from = pos < 0 || pos >= NB ? (d > 0 ? -1 : NB) : pos;
       for (let k = 1; k <= NB; k++) {
         const b = (((from + d * k) % NB) + NB) % NB;
-        if (!lock(b)) return b;
+        if (!locked[b]) return b;
       }
       return -1;
     }
     if (dir === DIR_PINGPONG) {
       for (let turn = 0; turn < 2; turn++) {
-        for (let b = pos + this.ppDir; b >= 0 && b < NB; b += this.ppDir) if (!lock(b)) return b;
+        for (let b = pos + this.ppDir; b >= 0 && b < NB; b += this.ppDir) if (!locked[b]) return b;
         this.ppDir = -this.ppDir;
       }
-      return pos >= 0 && pos < NB && !lock(pos) ? pos : -1;
+      return pos >= 0 && pos < NB && !locked[pos] ? pos : -1;
     }
     // random: any open band but the current one
     let open = 0;
-    for (let b = 0; b < NB; b++) if (!lock(b)) open++;
+    for (let b = 0; b < NB; b++) if (!locked[b]) open++;
     if (open === 0) return -1;
-    const cur = pos >= 0 && pos < NB && !lock(pos);
-    if (open === 1) return cur ? pos : this.next(-1, DIR_UP, lock);
+    const cur = pos >= 0 && pos < NB && !locked[pos];
+    if (open === 1) return cur ? pos : this.next(-1, DIR_UP);
     let k = Math.floor(this.rand() * (cur ? open - 1 : open));
     for (let b = 0; b < NB; b++) {
-      if (lock(b) || (cur && b === pos)) continue;
+      if (locked[b] || (cur && b === pos)) continue;
       if (k-- === 0) return b;
     }
     return -1;
@@ -159,7 +162,8 @@ export class BandScanner {
       this.u.fill(1);
       this.reset();
     }
-    const lock = (b: number) => e[this.iLock[b]] >= 0.5;
+    const locked = this.locked;
+    for (let b = 0; b < NB; b++) locked[b] = e[this.iLock[b]] >= 0.5 ? 1 : 0;
     const dir = Math.round(e[this.iDir]);
     const shape = Math.round(e[this.iShape]);
     const src = Math.max(0, Math.min(SCAN_SOURCE_IDS.length - 1, Math.round(e[this.iSrc])));
@@ -169,31 +173,33 @@ export class BandScanner {
     if (this.lfoPh > 1e6) this.lfoPh -= Math.floor(this.lfoPh);
 
     // step times in this block (0..1 of the block)
-    const fr: number[] = [];
+    const fr = this.stepFractions;
+    let count = 0;
     const c = ctx.clock;
     if (e[this.iSync] >= 0.5) {
       const D = DIVISIONS[Math.max(0, Math.min(DIVISIONS.length - 1, Math.round(e[this.iDiv])))].beats;
       if (c.beatsPrev !== this.lastBeats) this.restart = true; // first block, back from off, clock reset
       this.lastBeats = c.beats;
       // steps on the grid of DIV; a restart steps at once, the next one comes on the grid
-      if (this.restart) fr.push(0);
+      if (this.restart) fr[count++] = 0;
       else {
         const x0 = c.beatsPrev / D;
         const x1 = c.beats / D;
         const span = x1 - x0;
-        for (let k = Math.floor(x0) + 1; k <= Math.floor(x1) && fr.length < MAX_STEPS_PER_BLOCK; k++) fr.push(span > 0 ? (k - x0) / span : 1);
+        for (let k = Math.floor(x0) + 1; k <= Math.floor(x1) && count < MAX_STEPS_PER_BLOCK; k++) fr[count++] = span > 0 ? (k - x0) / span : 1;
       }
     } else {
       const rate = e[this.iRate];
       const a0 = this.acc;
       const a1 = a0 + rate * ctx.dt;
-      if (this.restart) fr.push(0);
-      for (let k = Math.floor(a0) + 1; k <= Math.floor(a1) && fr.length < MAX_STEPS_PER_BLOCK; k++) fr.push((k - a0) / (a1 - a0));
+      if (this.restart) fr[count++] = 0;
+      for (let k = Math.floor(a0) + 1; k <= Math.floor(a1) && count < MAX_STEPS_PER_BLOCK; k++) fr[count++] = (k - a0) / (a1 - a0);
       this.acc = a1 - Math.floor(a1);
     }
     this.restart = false;
 
-    for (const f of fr) {
+    for (let j = 0; j < count; j++) {
+      const f = fr[j];
       let v: number;
       let bip: boolean;
       if (src === 0) {
@@ -206,7 +212,7 @@ export class BandScanner {
       }
       let uv = bip ? 0.5 + 0.5 * v : v;
       uv = uv > 1 ? 1 : uv < 0 ? 0 : uv === uv ? uv : 0;
-      const b = this.next(this.pos, dir, lock);
+      const b = this.next(this.pos, dir);
       if (b < 0) break;
       this.pos = b;
       this.u[b * 2] = uv;
@@ -229,7 +235,7 @@ export class BandScanner {
     const depth = e[this.iDepth];
     const off = e[this.iOffset];
     const ly = this.layerDb, u = this.u;
-    for (let i = 0; i < NS; i++) ly[i] = lock(i >> 1) ? 0 : off - depth * (1 - u[i]);
+    for (let i = 0; i < NS; i++) ly[i] = locked[i >> 1] ? 0 : off - depth * (1 - u[i]);
   }
 
   /** clock reset / MIDI Start / switched on: the scan starts over at the first band */
