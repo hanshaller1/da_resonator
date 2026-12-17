@@ -12,6 +12,7 @@
  * FOOT: the footswitch and the MIDI note / CC that advances a pool (configFoot.ts).
  */
 import '../../styles/tabs/config.css';
+import { pageStorage } from '../../core/inputs';
 import type { EngineState, InputChannels, ParamStoreAPI } from '../../core/types';
 import { clockInfo } from '../clock';
 import { h, toggleClass } from '../dom';
@@ -49,6 +50,98 @@ function paramButtons(p: ParamStoreAPI, id: string, items: [string, string][], a
   sync();
   p.subscribe(id, sync);
   return h('span', { class: 'inst', role: 'group', 'aria-label': ariaLabel }, ...btns);
+}
+
+function buildHwSetup(p: ParamStoreAPI) {
+  const storage = pageStorage();
+  const storageKey = 'resonator.hwSetupFeedback';
+  let saved = 100;
+  let percent = saved;
+  const button = h('button', {
+    type: 'button',
+    class: 'inst-btn',
+    title: 'Choose feedback for all bands on both channels, then apply: KNOB FEEDBACK and FB COMMON',
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'cfg-hw-feedback',
+    'aria-expanded': 'false',
+  }, 'HW SETUP');
+  const quickValues = [25, 50, 75, 100].map((value) => {
+    const btn = h('button', { type: 'button', class: 'inst-btn' }, `${value} %`);
+    btn.addEventListener('click', () => setPercent(value));
+    return { value, btn };
+  });
+  const apply = h('button', { type: 'button', class: 'inst-btn is-selected', title: 'Apply the hardware setup to both channels' }, 'APPLY');
+  const setPercent = (next: number) => {
+    percent = Math.min(100, Math.max(0, next));
+    feedback.sync();
+    for (const { value, btn } of quickValues) {
+      toggleClass(btn, 'is-selected', value === percent);
+      btn.setAttribute('aria-pressed', String(value === percent));
+    }
+    apply.setAttribute('aria-label', `Apply hardware setup with ${percent}% feedback`);
+  };
+  const feedback = stepper('Feedback on both channels', () => percent, setPercent, (v) => `${v} %`);
+  const popover = h(
+    'div',
+    { id: 'cfg-hw-feedback', class: 'mod-pop cfg-hw-pop', hidden: true, role: 'dialog', 'aria-label': 'Hardware setup' },
+    h('span', { class: 'mod-pop-title', title: 'Last applied value is remembered in this browser, for all presets' }, 'Feedback L + R'),
+    h('div', { class: 'inst cfg-hw-quick', role: 'group', 'aria-label': 'Feedback presets' }, ...quickValues.map(({ btn }) => btn)),
+    h('div', { class: 'cfg-row' }, feedback.el, h('span', { class: 'inst' }, apply)),
+  );
+  let dismiss: AbortController | undefined;
+  const close = (restoreFocus = false) => {
+    if (popover.hidden) return;
+    popover.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    dismiss?.abort();
+    if (restoreFocus) button.focus({ preventScroll: true });
+  };
+  button.addEventListener('click', () => {
+    if (!popover.hidden) {
+      close(true);
+      return;
+    }
+    try {
+      const stored: unknown = JSON.parse(storage?.getItem(storageKey) ?? 'null');
+      if (typeof stored === 'number' && Number.isInteger(stored) && stored >= 0 && stored <= 100) saved = stored;
+    } catch {
+      /* keep the in-memory value */
+    }
+    setPercent(saved);
+    popover.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    dismiss = new AbortController();
+    const options = { capture: true, signal: dismiss.signal };
+    const closeOutside = (e: Event) => {
+      if (e.target instanceof Node && !popover.contains(e.target) && !button.contains(e.target)) close();
+    };
+    document.addEventListener('pointerdown', closeOutside, options);
+    document.addEventListener('focusin', closeOutside, options);
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+    }, options);
+    (quickValues.find(({ value }) => value === percent)?.btn ?? feedback.el).focus({ preventScroll: true });
+  });
+  apply.addEventListener('click', () => {
+    const fb = percent / 100; // Both channel specs use a linear 0–1 range.
+    p.set('reso.knob', 1);
+    p.set('reso.route', 1);
+    for (let b = 0; b < NUM_BANDS; b++) {
+      p.set(bandParamId(b, 'fb'), fb);
+      p.set(bandParamIdR(b, 'fb'), fb);
+    }
+    saved = percent;
+    try {
+      storage?.setItem(storageKey, String(saved));
+    } catch {
+      /* keep the in-memory value */
+    }
+    close(true);
+  });
+  return { button, popover, close };
 }
 
 type Page = 'general' | 'midi' | 'clock' | 'foot';
@@ -245,14 +338,9 @@ registerTab({
       return h('div', { class: 'cfg-row' }, h('span', { class: 'inst' }, b), h('span', { class: 'cfg-proto-text' }, title));
     });
     const allProto = (v: number) => () => PROTO.forEach(([id]) => p.set(id, v));
-    const hwSetup = h('button', { type: 'button', class: 'inst-btn', title: '1 · Like the hardware: KNOB FEEDBACK, FB COMMON, FB of every band 1' }, 'HW SETUP');
-    hwSetup.addEventListener('click', () => {
-      p.set('reso.knob', 1);
-      p.set('reso.route', 1);
-      for (let b = 0; b < NUM_BANDS; b++) {
-        p.set(bandParamId(b, 'fb'), 1);
-        p.set(bandParamIdR(b, 'fb'), 1);
-      }
+    const hwSetup = buildHwSetup(p);
+    tab.onVisible((visible) => {
+      if (!visible) hwSetup.close();
     });
     // trial build for docs/klang-original-2026-10-20.md: the numbers are its points, all off = today's sound
     const allOn = h('button', { type: 'button', class: 'inst-btn', title: 'All prototype switches on' }, 'ALL ON');
@@ -263,7 +351,7 @@ registerTab({
       'Prototype',
       'cfg-proto',
       ...protoBtns,
-      h('div', { class: 'cfg-row cfg-sep' }, h('span', { class: 'inst' }, hwSetup), h('span', { class: 'cfg-grow' }), h('span', { class: 'inst' }, allOn, allOff)),
+      h('div', { class: 'cfg-row cfg-sep cfg-proto-actions' }, h('span', { class: 'inst' }, hwSetup.button), hwSetup.popover, h('span', { class: 'inst cfg-proto-all' }, allOn, allOff)),
     );
 
     /* ---------- spread: what the SPREAD knob does (centre = neutral) ---------- */
@@ -361,6 +449,7 @@ registerTab({
       return { pg, b };
     });
     const showPage = (pg: Page) => {
+      if (pg !== 'general') hwSetup.close();
       page = pg;
       general.hidden = pg !== 'general';
       midiPage.el.hidden = pg !== 'midi';

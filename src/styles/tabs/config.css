@@ -16,6 +16,12 @@
 .cfg-proto { grid-area: help; }
 .cfg-proto-btn { min-width: 58px; }
 .cfg-proto-text { font-size: var(--fs-2xs); color: var(--c-text-3); }
+.cfg-row.cfg-proto-actions { position: relative; justify-content: space-between; gap: var(--sp-2); }
+.cfg-proto-all .inst-btn { padding-inline: var(--sp-3); }
+.mod-pop.cfg-hw-pop { position: absolute; inset: auto 0 calc(100% + var(--sp-2)); width: auto; max-width: none; }
+.cfg-hw-pop[hidden] { display: none; }
+.cfg-hw-pop .cfg-row { justify-content: space-between; }
+.cfg-hw-quick .inst-btn { flex: 1; justify-content: center; padding-inline: var(--sp-2); white-space: nowrap; }
 .cfg-card {
   display: flex;
   flex-direction: column;
