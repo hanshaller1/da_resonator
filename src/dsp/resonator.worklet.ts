@@ -1552,7 +1552,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
    * Writes the states and yBuf; returns true when a loop limits.
    */
   private drivenBands(ch: number, x: number, gAll: number, nlDamp: number): boolean {
-    const { cA1, cA2, cA3, cK, cG, ic1, ic2, yPrev, env, envRel, fbgA, fgA, tapA, tP, tB, tA1, tA2, tA3, tW, loops, loopCur, yBuf } = this;
+    const { cA1, cA2, cA3, cK, cG, ic1, ic2, yPrev, env, envRel, fbgA, fgA, tapA, tA1, tA2, tA3, tW, loops, loopCur, yBuf } = this;
     const { p, d, wl, wa, v } = loops;
     const common = this.fbRoute !== 0;
     const bandsDriven = loopCur[0] > 0, allDriven = loopCur[2] > 0;
@@ -1566,15 +1566,13 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       const k = cK[i];
       let a1 = cA1[i], a2 = cA2[i], a3 = cA3[i];
       const c1 = ic1[i], c2 = ic2[i];
-      const ypa = Math.abs(yPrev[i]);
-      let e = env[i] * envRel;
-      if (ypa > e) e = ypa;
+      const e = Math.max(env[i] * envRel, Math.abs(yPrev[i]));
       env[i] = e;
       if (nlDamp > 0) {
-        const y2 = e * e;
+        // k + nlDamp · e² / (1 + e²/4), as in the BAND route, with one division
+        const y2 = e * e, h = 1 + 0.25 * y2;
         const g = cG[i];
-        const ke = k + (nlDamp * y2) / (1 + 0.25 * y2);
-        a1 = 1 / (1 + g * (g + ke));
+        a1 = h / (h * (1 + g * (g + k)) + g * nlDamp * y2);
         a2 = g * a1;
         a3 = g * a2;
       }
@@ -1582,16 +1580,16 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       const P = k * (a1 * c1 - a2 * c2) + B * x;
       let w = pre ? fbgA[i] : fbgA[i] * fgA[i];
       if (common && !bandsDriven) w *= tapA[i];
-      tP[b] = P;
-      tB[b] = B;
+      p[b] = P;
+      d[b] = B;
+      wl[b] = w * z;
+      wa[b] = allPre ? 1 : fgA[i];
       tA1[b] = a1;
       tA2[b] = a2;
       tA3[b] = a3;
       tW[b] = w;
-      if (common) {
-        sWP += w * P;
-        sWB += w * B;
-      }
+      sWP += w * P;
+      sWB += w * B;
     }
     // y = p + d · r with r = what Feedback All adds (and, driven, the band returns); loops with a limiter are folded in
     let sc = 0, D = 0;
@@ -1607,41 +1605,38 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     let hot = common && !bandsDriven && sc < 0.8;
     // tone low pass of Feedback All: out = a · in + rest
     const lpA = this.faLpDriven, rest = (1 - lpA) * this.faLp[ch];
-    let sAP = 0, sAB = 0;
-    for (let b = 0; b < NB; b++) {
-      const i = b * 2 + ch;
-      let P = tP[b], B = tB[b];
-      const w = tW[b];
-      if (!bandsDriven) {
+    if (!bandsDriven) {
+      for (let b = 0; b < NB; b++) {
+        const i = b * 2 + ch, w = tW[b], B = d[b];
         if (common) {
           // u = x + r + sc · Σ w·y, solved for u
           const m = B / (1 - D);
-          P += sc * sWP * m;
-          B = m;
+          p[b] += sc * sWP * m;
+          d[b] = m;
           wl[b] = 0;
-        } else {
-          const wm = w < 0 ? -w : w;
-          let ge = 0;
-          if (wm > 1e-6) {
-            const u = wm * env[i] * BAND_CLIP_INV;
-            const g = pLoop ? protoLoopGain(w * yPrev[i]) : 1 / Math.sqrt(1 + u * u);
-            if (g < 0.8 && wm > HOT_LOOP_GAIN) hot = true;
-            ge = w * g;
-            if (B * ge > COMMON_D_MAX) ge = COMMON_D_MAX / B;
-          }
-          const m = 1 / (1 - B * ge);
-          P *= m;
-          B *= m;
-          wl[b] = ge; // the fed-back share, for the input of the filter below
+          continue;
         }
-      } else wl[b] = w * z;
-      p[b] = P;
-      d[b] = B;
-      if (allDriven) {
-        const a = allPre ? 1 : fgA[i];
-        wa[b] = a;
-        sAP += a * P;
-        sAB += a * B;
+        const wm = w < 0 ? -w : w;
+        let ge = 0;
+        if (wm > 1e-6) {
+          const u = wm * env[i] * BAND_CLIP_INV;
+          const g = pLoop ? protoLoopGain(w * yPrev[i]) : 1 / Math.sqrt(1 + u * u);
+          if (g < 0.8 && wm > HOT_LOOP_GAIN) hot = true;
+          ge = w * g;
+          if (B * ge > COMMON_D_MAX) ge = COMMON_D_MAX / B;
+        }
+        const m = 1 / (1 - B * ge);
+        p[b] *= m;
+        d[b] = B * m;
+        wl[b] = ge; // the fed-back share, for the input of the filter below
+      }
+    }
+    const ownLoop = bandsDriven && !common;
+    let sAP = 0, sAB = 0;
+    if (allDriven && !ownLoop) {
+      for (let b = 0; b < NB; b++) {
+        sAP += wa[b] * p[b];
+        sAB += wa[b] * d[b];
       }
     }
     const z2 = allDriven ? (loopCur[2] / A2) * gAll : 0;
@@ -1656,15 +1651,14 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       else loops.solveBands(ch, A);
     } else if (z2 !== 0) R = loops.solveAll(ch, z2 * (lpA * sAP + rest), z2 * lpA * sAB, A2);
 
-    const ownLoop = bandsDriven && !common;
-    let F = 0, faIn = 0;
+    let F = 0, faIn = 0, peak = 0;
     for (let b = 0; b < NB; b++) {
       const i = b * 2 + ch;
       const r = ownLoop ? v[b] + R : R;
       const y = p[b] + d[b] * r;
       let u = x + r;
       if (!bandsDriven) u = common ? x + (r + sc * sWP) / (1 - D) : u + wl[b] * y;
-      else if (ownLoop && Math.abs(wl[b] * y) > 0.9) hot = true;
+      peak = Math.max(peak, Math.abs(wl[b] * y));
       const c1 = ic1[i], c2 = ic2[i];
       const v3 = u - c2;
       const v1 = tA1[b] * c1 + tA2[b] * v3;
@@ -1682,8 +1676,9 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       yPrev[i] = y;
       yBuf[i] = y;
       F += tW[b] * y;
-      if (allDriven) faIn += wa[b] * y;
+      faIn += wa[b] * y;
     }
+    if (ownLoop && peak > 0.9) hot = true;
     if (common) {
       // the limiter's envelope runs on, for the way back to OFF
       const f = F < 0 ? -F : F, ef = this.envF[ch] * envRel;
