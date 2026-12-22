@@ -262,7 +262,7 @@ registerTab({
       const common = p.get('reso.route') >= 0.5;
       const knob = Math.round(p.get('reso.knob'));
       resoNote.textContent = [
-        `${common ? 'Bands feed back into the shared input' : 'Each band feeds back into itself'}, ${p.get(common ? 'reso.tapCommon' : 'reso.tapBand') >= 0.5 ? 'after' : 'before'} the fader${driveOf(p, 'reso.drive') ? `, DRIVE ${driveOf(p, 'reso.drive')}` : ''}.`,
+        `${common ? 'Bands feed the shared input' : 'Each band feeds itself'} ${p.get(common ? 'reso.tapCommon' : 'reso.tapBand') >= 0.5 ? 'after' : 'before'} the fader${driveOf(p, 'reso.drive') ? `, DRIVE ${driveOf(p, 'reso.drive')}` : ''}.`,
         knob === 2
           ? 'RESONANCE moves a resonance spot from band 1 to 10.'
           : knob === 1
@@ -275,15 +275,14 @@ registerTab({
     // drive, ceiling and tap have a page of their own (like the clocks)
     const loopSettings = h('button', { type: 'button', class: 'inst-btn', title: 'DRIVE, CEILING and tap of the feedback loops' }, 'LOOP');
     loopSettings.addEventListener('click', () => showPage('loop'));
-    const row = (key: string, el: HTMLElement) => h('div', { class: 'cfg-row' }, h('span', { class: 'cfg-key' }, key), el);
-    const reso = h(
-      'section',
-      { class: 'cfg-card cfg-reso' },
-      h('div', { class: 'cfg-card-head' }, h('h3', { class: 'cfg-title micro-label' }, 'Resonance'), h('span', { class: 'inst' }, loopSettings)),
+    const row = (key: string, ...el: HTMLElement[]) => h('div', { class: 'cfg-row' }, h('span', { class: 'cfg-key' }, key), ...el);
+    const reso = card(
+      'Resonance',
+      'cfg-reso',
       row('FB', paramButtons(p, 'reso.route', [
         ['BAND', 'Each band feeds back into itself (before its fader, or after it: LOOP page)'],
         ['COMMON', 'The bands feed back into the shared input of all bands (hardware), after their faders or before them (LOOP page)'],
-      ], 'Feedback route')),
+      ], 'Feedback route'), h('span', { class: 'inst' }, loopSettings)),
       row('KNOB', paramButtons(p, 'reso.knob', [
         ['RES', 'RESONANCE shifts RES of the bands'],
         ['FEEDBACK', 'RESONANCE sets all feedback like the hardware: centre none, right more, left inverted'],
@@ -304,17 +303,17 @@ registerTab({
     );
 
     /* ---------- prototype switches (docs/klang-original-2026-10-20.md, points 1 to 8; all off = today) ---------- */
-    const PROTO: [string, string, string][] = [
-      ['proto.loop', 'LOOP', '2 · Loops saturate (RAW), pitch moves with level. No effect on a loop with DRIVE'],
+    const PROTO: [string, string, string, string?][] = [
+      ['proto.loop', 'LOOP', '2 · Loops saturate (RAW), pitch moves with level', 'No effect on a loop with DRIVE (LOOP page)'],
       ['proto.reserve', 'RSV', '3 · More feedback past 3:30'],
-      ['proto.input', 'INPUT', '4 · Input clips at full scale, FB ALL through it (not with DRIVE)'],
+      ['proto.input', 'INPUT', '4 · Input clips at full scale, FB ALL through it', 'FB ALL with DRIVE (LOOP page) does not pass it'],
       ['proto.notch', 'NOTCH', '5 · Left of centre: notches at the band centres'],
       ['proto.noise', 'NOISE', '6 · Noise −80 dBFS at ANALOG 1'],
       ['proto.build', 'BUILD', '7 · Resonance builds up evenly from the centre'],
       ['proto.spread', 'TOL', '8 · Bands differ like analog parts (with ANALOG)'],
     ];
-    const protoBtns = PROTO.map(([id, label, title]) => {
-      const b = h('button', { type: 'button', class: 'inst-btn cfg-proto-btn', title }, label);
+    const protoBtns = PROTO.map(([id, label, title, more]) => {
+      const b = h('button', { type: 'button', class: 'inst-btn cfg-proto-btn', title: more ? `${title}. ${more}` : title }, label);
       b.addEventListener('click', () => p.set(id, p.get(id) >= 0.5 ? 0 : 1));
       const sync = () => {
         const on = p.get(id) >= 0.5;
