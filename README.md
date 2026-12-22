@@ -121,8 +121,8 @@ Stand nach dem DSP-Durchgang vom 16.10.2026, siehe `docs/dsp-durchgang-2026-10-1
   Hardware (RES 0,03, Güte 0,7). Stehen dann alle Fader auf 0 dB, ist die Summe flach bei 0 dB.
   Ab RES 0,45 werden die Bänder schmaler und lauter wie bisher.
 - **FB pro Band**, Einstellung FB:
-  - BAND (Standard): Jedes Band speist nur sich selbst zurück, vor dem Fader. Eigenschwingung ab 0,87.
-  - COMMON: Die Bänder speisen nach ihren Fadern in den gemeinsamen Eingang aller Bänder, wie an der Hardware.
+  - BAND (Standard): Jedes Band speist nur sich selbst zurück, ab Werk vor dem Fader. Eigenschwingung ab 0,87.
+  - COMMON: Die Bänder speisen in den gemeinsamen Eingang aller Bänder, ab Werk nach ihren Fadern wie an der Hardware.
     Ein hochgezogener Fader lässt sein Band klingeln, und die Bänder regen sich gegenseitig an.
 - **RESONANCE-Knopf**, Einstellung KNOB:
   - RES (Standard): verschiebt RES der Bänder.
@@ -137,7 +137,18 @@ Stand nach dem DSP-Durchgang vom 16.10.2026, siehe `docs/dsp-durchgang-2026-10-1
   - BANDS: Der Knopf wirkt auf alle Bänder gleich (ALL), zu den Höhen ansteigend (HIGHS) oder zu den Tiefen ansteigend (LOWS).
 - **FB ALL:** Eigenschwingung ab AMT ≈ 0,75 mit Fadern auf 0 dB, bei breiten wie schmalen Bändern.
   Ältere Presets werden beim Laden umgerechnet und klingen gleich.
-- Die vier Einstellungen werden im Preset gespeichert und nicht moduliert.
+- **Seite LOOP** (CONFIG → LOOP, seit 1.2.0), getrennt für die Bänder (FB) und für FB ALL:
+  - TAP: PRE nimmt die Bänder vor dem Fader ab, POST danach. Der Abgriff gilt je Weg (BAND, COMMON, FB ALL).
+    Bei PRE klingt ein Band auch mit geschlossenem Fader weiter, bei POST regelt der Fader die Rückkopplung mit.
+  - DRIVE: OFF ist der bisherige Begrenzer mit sauberem Ton. Von 0,5 bis 16 sättigt die Schleife selbst, wie
+    DEV FB DRIVE in da_filta: mehr Obertöne, tiefere Tonhöhe, und je höher DRIVE, desto weniger FB braucht ein
+    Band zum Klingen. Auf COMMON rasten benachbarte Bänder gemeinsam auf einen Ton ein.
+  - CEIL: höchster Pegel der Rückkopplung, 0,25 bis 4 × Vollausschlag. Reine Skalierung: 0,25 klingt wie ein
+    viermal lauterer Eingang bei einem Viertel des Pegels. Bei 4 den OUTPUT zurücknehmen, sonst begrenzt der Ausgang.
+  - EVEN: leicht unsymmetrische Sättigung mit geraden Obertönen, für beide Schleifen, nur mit DRIVE.
+  - Mit DRIVE wirkt LOOP (Prototype) in dieser Schleife nicht, und FB ALL läuft nicht durch INPUT.
+  - Der Rechenweg steht in `src/dsp/driveLoop.ts`. Alle Werte ab Werk klingen bitgleich zu 1.1.1.
+- Alle Einstellungen werden im Preset gespeichert und nicht moduliert.
 
 ### Pre- und Post-Filter: KEY, ENV, SPREAD
 

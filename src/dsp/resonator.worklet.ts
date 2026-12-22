@@ -1,16 +1,17 @@
 /**
  * Erica Synths "Resonant Filterbank" emulation: AudioWorklet DSP core.
  *
- * Bundled by esbuild into one IIFE script, so it may only import from ../shared/*.
+ * Bundled by esbuild into one IIFE script, so it may only import from ../shared/* and its own folder.
  *
  * ─── Signal flow (per channel; L and R have their own filters) ───────────────
  *   in ─► input gain (0..24 dB) ─► analog saturator ─► (+ noise floor) ─► (+ Feedback-All return)
  *      ─► 10 × [ TPT SVF bandpass with its feedback ─► band dynamics ] ─► fader ─► makeup ─► spread ─► Σ wet
  *   Feedback route (CONFIG, param reso.route):
- *     BAND   : every band feeds back into its own input, before its fader.
+ *     BAND   : every band feeds back into its own input, before its fader (reso.tapBand POST: after it).
  *     COMMON : the bands feed back after their faders (at tap level) into the shared input of all bands,
- *              like the hardware: a raised fader makes its band ring, neighbours excite each other.
- *   Σ taps (after the faders, at tap level) ─► Feedback-All loop: tone LP ─► DC block ─► soft clip ─► × amount
+ *              like the hardware: a raised fader makes its band ring, neighbours excite each other
+ *              (reso.tapCommon PRE: before their faders).
+ *   Σ taps (after the faders, reso.tapAll PRE: before them; at tap level) ─► Feedback-All loop: tone LP ─► DC block ─► soft clip ─► × amount
  *      ─► (back to the band inputs, 1-sample delay)
  *   out = safetyClip( (dry·cos(mix·π/2) + wet·sin(mix·π/2)) · outputGain ), crossfaded with dry by bypass.
  *
@@ -69,6 +70,13 @@
  *  Feedback All: loop gain = 1.3 × amount × (summed band taps, ≈ 1 at the band centres for any RES).
  *                With faders at 0 dB the loop reaches the edge of self-oscillation around amount ≈ 0.75.
  *                Bounded by a soft clipper after the gain, r/√(1+(r/0.7)²), so the return never exceeds 0.7.
+ *  DRIVE       : CONFIG → LOOP, reso.drive / .ceil for the band loops, reso.allDrive / .allCeil for Feedback All
+ *                (0 = off = the limiters above). The loop saturates the waveform: return = c·tanh(d·G·y/c), y = the
+ *                band or the sum of the bands at the tap, without the tap level. Solved delay-free by
+ *                dsp/driveLoop.ts (drivenBands), Feedback All included, so it has no 1-sample delay then and
+ *                bypasses proto.input. The edge of self-oscillation moves to d·G = 1, the pitch falls with d,
+ *                bands on COMMON lock together. The ceiling c only scales: input × 1/c, output × c.
+ *                reso.even shifts the curve by LOOP_EVEN_BIAS (even harmonics) at the same slope at zero.
  *  Spread      : −1..1, centre (0) = untouched stereo. CONFIG param reso.spread chooses the function:
  *                ODD/EVEN: per band, mid m = (L+R)/2, side d = (L−R)/2. Right of centre odd bands (1,3,5,7,9;
  *                index 0,2,…) pan m towards L and even bands towards R, left of centre the other way round,

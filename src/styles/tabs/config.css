@@ -37,6 +37,7 @@
 .cfg-sub { margin-top: var(--sp-2); padding-top: var(--sp-4); border-top: 1px solid var(--c-line); }
 .cfg-row { display: flex; align-items: center; gap: var(--sp-4); min-width: 0; }
 .cfg-grow { flex: 1; }
+.cfg-row > .inst[hidden] { display: none; }
 .cfg-key { flex: none; width: 44px; color: var(--c-text-3); font-size: var(--fs-2xs); font-weight: var(--fw-medium); letter-spacing: var(--ls-label); }
 .cfg-val { color: var(--c-accent); font: var(--fw-medium) var(--fs-xs) / 1 var(--font-mono); white-space: nowrap; }
 .cfg-note { margin: 0; color: var(--c-text-3); font-size: var(--fs-xs); line-height: 1.45; }
@@ -88,7 +89,7 @@
 .cfg-help-list dt { color: var(--c-text); font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; }
 .cfg-help-list dd { margin: 0; color: var(--c-text-3); }
 
-/* pages: GENERAL (.cfg), MIDI (.cfg-midi), CLOCK (.cfg-clk) and FOOT (.cfg-foot), switched in the status line */
+/* pages: GENERAL (.cfg), MIDI (.cfg-midi), CLOCK and LOOP (.cfg-clk) and FOOT (.cfg-foot), switched in the status line */
 .cfg, .cfg-midi, .cfg-clk, .cfg-foot { height: 100%; box-sizing: border-box; }
 .cfg[hidden], .cfg-midi[hidden], .cfg-clk[hidden], .cfg-foot[hidden] { display: none; }
 

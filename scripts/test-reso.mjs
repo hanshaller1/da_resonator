@@ -1,6 +1,6 @@
 // Offline tests for the resonance setup of 2026-10-16 (docs/dsp-durchgang-2026-10-16.md):
 // flat broad default bands, Feedback All scale, the COMMON feedback route, the FEEDBACK knob
-// (incl. inverted feedback), knob curve and band weighting.
+// (incl. inverted feedback), knob curve and band weighting; the LOOP page (drive, ceiling, tap).
 // Run: node scripts/test-reso.mjs
 import { BLOCK, FS, check, importTs, loadProcessor, results, run } from './testkit.mjs';
 
@@ -222,6 +222,27 @@ const f2 = (x) => x.toFixed(2);
     shiftOk && lowL > lowR + 6 && highR > highL + 6 && midC > midL + 6,
     `band 1 left/right ${f2(lowL)} / ${f2(lowR)} dB, band 10 ${f2(highL)} / ${f2(highR)} dB, band 5 centre/left ${f2(midC)} / ${f2(midL)} dB`,
   );
+}
+
+/* ---------- 9. LOOP page: DRIVE moves the edge of self-oscillation, CEILING only scales, TAP picks the fader side ---------- */
+{
+  const mk = (over, fb = 0.9, fd = 0) => {
+    const v = setup({ res: 0.3, solo: 2, fd });
+    for (const id of ['band2.fb', 'band2.fbR']) v[idx(id)] = fb;
+    for (const id in over) v[idx(id)] = over[id];
+    return v;
+  };
+  const edge = [2, 3, 4].map((d) => onset((x) => mk({ 'reso.drive': d }, x))); // DRIVE 1, 2, 4
+  const edgeOk = edge.every((e, i) => Math.abs(e - 0.87 / [1, 2, 4][i]) < 0.04);
+  // input × 0.25 and ceiling × 0.25 = the same sound at a quarter of the level
+  const scaled = (c, s) => render(mk({ 'reso.drive': 4, 'reso.ceil': c, analog: 0, outputGain: -12 }), 0.4, (n) => (n < 4800 ? s * Math.sin(0.02 * n) * 0.4 : 0)).L;
+  const full = scaled(2, 1), quarter = scaled(0, 0.25);
+  const off = full.reduce((m, x, i) => Math.max(m, Math.abs(x - 4 * quarter[i])), 0);
+  const peak = full.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  // a fader at -12 dB: POST loses the loop, PRE keeps it
+  const taps = [0, 1].map((route) => [0, 1].map((t) => sustains(mk({ 'reso.drive': 2, 'reso.route': route, 'reso.tapBand': t, 'reso.tapCommon': t }, 0.95, -12))));
+  const tapOk = taps.every(([pre, post]) => pre && !post);
+  check('9 LOOP page: drive, ceiling, tap', edgeOk && off < 0.02 * peak && tapOk, `edge at FB ${edge.map(f2).join(' / ')} (DRIVE 1 / 2 / 4), ceiling error ${(off / peak).toFixed(4)}, rings at -12 dB PRE/POST ${JSON.stringify(taps)}`);
 }
 
 console.table(results);

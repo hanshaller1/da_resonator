@@ -1,5 +1,5 @@
 /**
- * CONFIG tab: four pages, switched in the status line.
+ * CONFIG tab: five pages, switched in the status line.
  * GENERAL: the source (select, play, level, file) with the audio input under it (channels,
  * Elektron AUTO; the device is chosen in the source list), the clocks as information (INT and
  * MIDI with tempo and beats, the MIDI source), the resonance setup (feedback route, what the
@@ -7,6 +7,7 @@
  * switches of the sound evaluation (trial build, in place of the short help).
  * The source controls share the header's Transport, so both always agree; SRC in the header opens
  * this page.
+ * LOOP: DRIVE, CEILING and tap of the feedback loops (configLoop.ts).
  * MIDI: device, channels and CC map (configMidi.ts).
  * CLOCK: the settings of the internal and the MIDI clock (configClock.ts).
  * FOOT: the footswitch and the MIDI note / CC that advances a pool (configFoot.ts).
@@ -20,10 +21,12 @@ import { audioStateText, buildLevelSlider, buildPlayButton, buildSourceSelect, f
 import { flash } from '../shell/panelHost';
 import { DESIGN_H, DESIGN_W, onScaleChange, uiScale } from '../shell/stage';
 import { registerTab } from '../shell/tabs';
+import { paramButtons } from '../components/paramButtons';
 import { stepper } from '../components/stepper';
 import { getTheme, type ThemePref } from '../theme';
 import { buildClockPage } from './configClock';
 import { buildFootPage } from './configFoot';
+import { buildLoopPage, driveOf, loopText } from './configLoop';
 import { buildMidiPage, runWhileVisible } from './configMidi';
 import { playKit } from '../pool';
 import { fbKeys, WOBBLE_MAX, WOBBLE_MIN } from '../fbKeys';
@@ -31,25 +34,6 @@ import { bandParamId, bandParamIdR, FADER_MAX_DB, FADER_MIN_DB, NUM_BANDS } from
 
 function card(title: string, cls: string, ...children: (Node | null)[]): HTMLElement {
   return h('section', { class: `cfg-card ${cls}` }, h('h3', { class: 'cfg-title micro-label' }, title), ...children);
-}
-
-/** segmented buttons for a discrete param (one button per option, [label, title]) */
-function paramButtons(p: ParamStoreAPI, id: string, items: [string, string][], ariaLabel: string): HTMLElement {
-  const btns = items.map(([label, title], i) => {
-    const b = h('button', { type: 'button', class: 'inst-btn', title }, label);
-    b.addEventListener('click', () => p.set(id, i));
-    return b;
-  });
-  const sync = () => {
-    const v = Math.round(p.get(id));
-    btns.forEach((b, i) => {
-      toggleClass(b, 'is-selected', v === i);
-      b.setAttribute('aria-pressed', String(v === i));
-    });
-  };
-  sync();
-  p.subscribe(id, sync);
-  return h('span', { class: 'inst', role: 'group', 'aria-label': ariaLabel }, ...btns);
 }
 
 function buildHwSetup(p: ParamStoreAPI) {
@@ -144,7 +128,7 @@ function buildHwSetup(p: ParamStoreAPI) {
   return { button, popover, close };
 }
 
-type Page = 'general' | 'midi' | 'clock' | 'foot';
+type Page = 'general' | 'loop' | 'midi' | 'clock' | 'foot';
 
 /** set while mounted: show the page of `id` (and flash the source card for 'config.source') */
 let revealHere: ((id: string) => void) | null = null;
@@ -166,7 +150,8 @@ registerTab({
     const midiPage = buildMidiPage(engine, tab.notify);
     const clockPage = buildClockPage(engine);
     const footPage = buildFootPage(engine, tab.notify);
-    body.append(general, midiPage.el, clockPage.el, footPage.el);
+    const loopPage = buildLoopPage(engine.params);
+    body.append(general, loopPage, midiPage.el, clockPage.el, footPage.el);
 
     /* ---------- source, with the audio input under LOAD FILE ---------- */
     const fileBtn = h('button', { type: 'button', class: 'btn cfg-file' }, 'LOAD FILE…');
@@ -277,7 +262,7 @@ registerTab({
       const common = p.get('reso.route') >= 0.5;
       const knob = Math.round(p.get('reso.knob'));
       resoNote.textContent = [
-        common ? 'Bands feed back after their faders into the shared input.' : 'Each band feeds back into itself.',
+        `${common ? 'Bands feed back into the shared input' : 'Each band feeds back into itself'}, ${p.get(common ? 'reso.tapCommon' : 'reso.tapBand') >= 0.5 ? 'after' : 'before'} the fader${driveOf(p, 'reso.drive') ? `, DRIVE ${driveOf(p, 'reso.drive')}` : ''}.`,
         knob === 2
           ? 'RESONANCE moves a resonance spot from band 1 to 10.'
           : knob === 1
@@ -286,15 +271,18 @@ registerTab({
       ].join(' ');
     };
     syncReso();
-    p.subscribe('reso.route', syncReso);
-    p.subscribe('reso.knob', syncReso);
+    for (const id of ['reso.route', 'reso.knob', 'reso.tapBand', 'reso.tapCommon', 'reso.drive']) p.subscribe(id, syncReso);
+    // drive, ceiling and tap have a page of their own (like the clocks)
+    const loopSettings = h('button', { type: 'button', class: 'inst-btn', title: 'DRIVE, CEILING and tap of the feedback loops' }, 'LOOP');
+    loopSettings.addEventListener('click', () => showPage('loop'));
     const row = (key: string, el: HTMLElement) => h('div', { class: 'cfg-row' }, h('span', { class: 'cfg-key' }, key), el);
-    const reso = card(
-      'Resonance',
-      'cfg-reso',
+    const reso = h(
+      'section',
+      { class: 'cfg-card cfg-reso' },
+      h('div', { class: 'cfg-card-head' }, h('h3', { class: 'cfg-title micro-label' }, 'Resonance'), h('span', { class: 'inst' }, loopSettings)),
       row('FB', paramButtons(p, 'reso.route', [
-        ['BAND', 'Each band feeds back into itself, before its fader'],
-        ['COMMON', 'The bands feed back after their faders into the shared input of all bands (hardware)'],
+        ['BAND', 'Each band feeds back into itself (before its fader, or after it: LOOP page)'],
+        ['COMMON', 'The bands feed back into the shared input of all bands (hardware), after their faders or before them (LOOP page)'],
       ], 'Feedback route')),
       row('KNOB', paramButtons(p, 'reso.knob', [
         ['RES', 'RESONANCE shifts RES of the bands'],
@@ -317,9 +305,9 @@ registerTab({
 
     /* ---------- prototype switches (docs/klang-original-2026-10-20.md, points 1 to 8; all off = today) ---------- */
     const PROTO: [string, string, string][] = [
-      ['proto.loop', 'LOOP', '2 · Loops saturate (RAW), pitch moves with level'],
+      ['proto.loop', 'LOOP', '2 · Loops saturate (RAW), pitch moves with level. No effect on a loop with DRIVE'],
       ['proto.reserve', 'RSV', '3 · More feedback past 3:30'],
-      ['proto.input', 'INPUT', '4 · Input clips at full scale, FB ALL through it'],
+      ['proto.input', 'INPUT', '4 · Input clips at full scale, FB ALL through it (not with DRIVE)'],
       ['proto.notch', 'NOTCH', '5 · Left of centre: notches at the band centres'],
       ['proto.noise', 'NOISE', '6 · Noise −80 dBFS at ANALOG 1'],
       ['proto.build', 'BUILD', '7 · Resonance builds up evenly from the centre'],
@@ -345,7 +333,7 @@ registerTab({
     // trial build for docs/klang-original-2026-10-20.md: the numbers are its points, all off = today's sound
     const allOn = h('button', { type: 'button', class: 'inst-btn', title: 'All prototype switches on' }, 'ALL ON');
     allOn.addEventListener('click', allProto(1));
-    const allOff = h('button', { type: 'button', class: 'inst-btn', title: 'All prototype switches off (today\'s sound)' }, 'ALL OFF');
+    const allOff = h('button', { type: 'button', class: 'inst-btn', title: 'All prototype switches off (the LOOP page stays as it is)' }, 'ALL OFF');
     allOff.addEventListener('click', allProto(0));
     const protoCard = card(
       'Prototype',
@@ -439,11 +427,12 @@ registerTab({
     let page: Page = 'general';
     const PAGE_TITLES: Record<Page, string> = {
       general: 'Source, input, clocks, resonance, display',
+      loop: 'Feedback loops: drive, ceiling, tap before or after the fader',
       midi: 'MIDI device, channels and CC map',
       clock: 'Internal clock and MIDI clock',
       foot: 'Footswitch: actions, key, MIDI; MIDI advance of a pool',
     };
-    const pageBtns = (['general', 'midi', 'clock', 'foot'] as const).map((pg) => {
+    const pageBtns = (['general', 'loop', 'midi', 'clock', 'foot'] as const).map((pg) => {
       const b = h('button', { type: 'button', class: 'inst-btn', title: PAGE_TITLES[pg] }, pg.toUpperCase());
       b.addEventListener('click', () => showPage(pg));
       return { pg, b };
@@ -452,6 +441,7 @@ registerTab({
       if (pg !== 'general') hwSetup.close();
       page = pg;
       general.hidden = pg !== 'general';
+      loopPage.hidden = pg !== 'loop';
       midiPage.el.hidden = pg !== 'midi';
       clockPage.el.hidden = pg !== 'clock';
       footPage.el.hidden = pg !== 'foot';
@@ -477,10 +467,13 @@ registerTab({
     const sync = (st: EngineState = engine.state) => {
       const txt = audioStateText(st);
       status.textContent =
-        page === 'midi' ? midiPage.status() : page === 'clock' ? clockPage.status() : page === 'foot' ? footPage.status() : ['Settings', txt.label + (st === 'running' ? ` · ${formatSampleRate(engine.sampleRate)}` : ''), `Source ${t.sourceLabel}`].join(' · ');
+        page === 'midi' ? midiPage.status() : page === 'clock' ? clockPage.status() : page === 'foot' ? footPage.status() : page === 'loop' ? loopText(p) : ['Settings', txt.label + (st === 'running' ? ` · ${formatSampleRate(engine.sampleRate)}` : ''), `Source ${t.sourceLabel}`].join(' · ');
     };
     showPage('general');
     engine.onStateChange(sync);
+    p.subscribeAll((id) => {
+      if (page === 'loop' && id.startsWith('reso.')) sync();
+    });
     t.onSourceLabel(() => sync());
   },
 });

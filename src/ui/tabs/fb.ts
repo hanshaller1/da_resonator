@@ -111,10 +111,10 @@ function statusLine(engine: EngineAPI, el: HTMLElement): void {
     const l = allText('fbAllOn', 'fbAll');
     const r = allText('fbAllOnR', 'fbAllR');
     const anyOn = p.get('fbAllOn') >= 0.5 || p.get('fbAllOnR') >= 0.5;
-    fbAll.textContent = (l === r ? l : `L ${l} · R ${r}`) + (anyOn ? ` · tone ${val('fbAllTone')}` : '');
+    fbAll.textContent = (l === r ? l : `L ${l} · R ${r}`) + (anyOn ? ` · tone ${val('fbAllTone')}${p.get('reso.allDrive') >= 0.5 ? ` · drive ${val('reso.allDrive')}` : ''}` : '');
     // a band counts once, whichever channel feeds back
     const n = Array.from({ length: NUM_BANDS }, (_, b) => Math.max(p.get(bandParamId(b, 'fb')), p.get(bandParamIdR(b, 'fb'))) > 0.02).filter(Boolean).length;
-    bands.textContent = (n ? `${n} band${n === 1 ? '' : 's'}` : 'none') + (p.get('reso.route') >= 0.5 ? ' · common' : '');
+    bands.textContent = (n ? `${n} band${n === 1 ? '' : 's'}` : 'none') + (p.get('reso.route') >= 0.5 ? ' · common' : '') + (p.get('reso.drive') >= 0.5 ? ` · drive ${val('reso.drive')}` : '');
   };
   sync();
   p.subscribeAll((id) => {

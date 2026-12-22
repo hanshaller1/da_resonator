@@ -11,9 +11,10 @@
  * return of the previous sample and keep a bracket, so they stay on their branch until it ends, and every
  * result is bounded by the ceiling whatever the loop gain.
  */
-const EPS = 1e-8;
+const TOL = 1e-6; // of the ceiling (−120 dB): largest error of a solved return
 const NEWTON_STEPS = 6;
 const BISECT_STEPS = 20;
+const NESTED_STEPS = 10;
 
 /** tanh as a continued fraction: error < 1e-6 up to |x| = 3, 1e-4 at the clamp */
 export function fastTanh7(x: number): number {
@@ -45,6 +46,7 @@ export class DriveLoop {
   private tb = 0;
   private norm = 1;
   private resAll = 0;
+  private R = 0;
   private diagAll = 1;
 
   constructor(private readonly nb: number) {
@@ -79,13 +81,13 @@ export class DriveLoop {
 
   /** v = A · shape(p + q · v), started at `from` */
   private root(p: number, q: number, A: number, from: number): number {
-    const an = A * this.norm, b = this.bias, tb = this.tb;
+    const an = A * this.norm, b = this.bias, tb = this.tb, tol = TOL * A;
     let hi = an * (1 - tb), lo = -an * (1 + tb);
     let v = from > hi ? hi : from < lo ? lo : from;
     for (let n = 0; n < NEWTON_STEPS; n++) {
       const t = fastTanh7(p + q * v + b);
       const e = v - an * (t - tb);
-      if (e < EPS && e > -EPS) return v;
+      if (e < tol && e > -tol) return v;
       if (e > 0) hi = v;
       else if (e < 0) lo = v;
       else return 0;
@@ -94,10 +96,11 @@ export class DriveLoop {
     }
     for (let n = 0; n < BISECT_STEPS; n++) {
       const e = v - an * (fastTanh7(p + q * v + b) - tb);
-      if (e < EPS && e > -EPS) return v;
+      if (e < tol && e > -tol) return v;
       if (e > 0) hi = v;
       else lo = v;
       v = 0.5 * (lo + hi);
+      if (hi - lo < tol) break;
     }
     return v;
   }
@@ -124,7 +127,7 @@ export class DriveLoop {
   /** COMMON and FB ALL into the same input: r = A1 · shape(p1 + q1 · r) + A2 · shape(p2 + q2 · r); returns r */
   solveCommonAll(ch: number, p1: number, q1: number, A1: number, p2: number, q2: number, A2: number): number {
     const n = this.norm, b = this.bias, tb = this.tb;
-    const an1 = A1 * n, an2 = A2 * n;
+    const an1 = A1 * n, an2 = A2 * n, tol = TOL * (A1 < A2 ? A1 : A2);
     let hi = (an1 + an2) * (1 - tb), lo = -(an1 + an2) * (1 + tb);
     let r = this.lastCommon[ch] + this.lastAll[ch];
     if (r > hi) r = hi;
@@ -134,7 +137,7 @@ export class DriveLoop {
       t1 = fastTanh7(p1 + q1 * r + b);
       t2 = fastTanh7(p2 + q2 * r + b);
       const e = r - an1 * (t1 - tb) - an2 * (t2 - tb);
-      if (e < EPS && e > -EPS) break;
+      if ((e < tol && e > -tol) || hi - lo < tol) break;
       if (e > 0) hi = r;
       else if (e < 0) lo = r;
       else {
@@ -175,26 +178,15 @@ export class DriveLoop {
     return mA > max ? mA : max === max ? max : Infinity;
   }
 
-  /**
-   * per-band loops and Feedback All together: fills v, returns the FB ALL return.
-   * Newton on the whole system (an elimination of the bands costs no more than one pass over them) with step
-   * halving; if that stalls, the FB ALL return is bracketed and the bands are solved for each trial.
-   */
-  solveBandsAll(ch: number, A: number, pz: number, qz: number, A2: number): number {
-    const { p, d, wl, v, last, warm, best, trial, res, diag, toAll, delta, nb } = this;
+  /** Newton on the per-band loops plus FB ALL from v and R, with step halving; returns the largest residual left */
+  private newtonArrow(R: number, A: number, pz: number, qz: number, A2: number, tol: number): number {
+    const { wl, v, trial, res, diag, toAll, delta, nb } = this;
     const an = A * this.norm, an2 = A2 * this.norm, tb = this.tb;
     const vHi = an * (1 - tb), vLo = -an * (1 + tb), rHi = an2 * (1 - tb), rLo = -an2 * (1 + tb);
-    const o = ch * nb;
-    for (let b = 0; b < nb; b++) {
-      const l = last[o + b];
-      warm[b] = v[b] = wl[b] === 0 ? 0 : l > vHi ? vHi : l < vLo ? vLo : l;
-    }
-    const l0 = this.lastAll[ch];
-    let R = l0 > rHi ? rHi : l0 < rLo ? rLo : l0;
-    const R0 = R;
     let err = this.evalArrow(v, R, A, pz, qz, A2);
-    let stalled = false;
-    for (let n = 0; n < NEWTON_STEPS && err >= EPS; n++) {
+    this.R = R;
+    for (let n = 0; n < NEWTON_STEPS && err >= tol; n++) {
+      // eliminate the bands (each knows only its own return and R), solve for R, put it back
       let schur = this.diagAll, num = -this.resAll;
       for (let b = 0; b < nb; b++) {
         if (wl[b] === 0) continue;
@@ -203,66 +195,83 @@ export class DriveLoop {
         num += m * res[b];
       }
       const dR = num / schur;
-      if (!(dR < 1e9 && dR > -1e9)) {
-        stalled = true;
-        break;
-      }
+      if (!(dR < 1e9 && dR > -1e9)) return err;
       for (let b = 0; b < nb; b++) delta[b] = wl[b] === 0 ? 0 : (-res[b] - (diag[b] - 1) * dR) / diag[b];
       let ok = false;
-      for (let l = 1; l > 0.1; l *= 0.5) {
+      for (let l = 1; l > 0.2; l *= 0.5) {
         for (let b = 0; b < nb; b++) {
           const c = v[b] + l * delta[b];
           trial[b] = wl[b] === 0 ? 0 : c > vHi ? vHi : c > vLo ? c : vLo;
         }
-        const c = R + l * dR;
+        const c = this.R + l * dR;
         const Rc = c > rHi ? rHi : c > rLo ? c : rLo;
         const e = this.evalArrow(trial, Rc, A, pz, qz, A2);
         if (e < err) {
           v.set(trial);
-          R = Rc;
+          this.R = Rc;
           err = e;
           ok = true;
           break;
         }
       }
-      if (!ok) {
-        stalled = true;
-        break;
-      }
+      if (!ok) return err;
     }
-    if (stalled || err >= EPS) {
+    return err;
+  }
+
+  /**
+   * per-band loops and Feedback All together: fills v, returns the FB ALL return.
+   * Newton on the whole system from the previous sample. Where the branch of a band has ended (loop gain above 1,
+   * the band flips over) Newton stalls: then the bands are solved one by one at the previous FB ALL return, which
+   * takes them over the edge, and Newton starts again from there. Only if FB ALL itself flips is it bracketed,
+   * with the bands solved for each trial.
+   */
+  solveBandsAll(ch: number, A: number, pz: number, qz: number, A2: number): number {
+    const { p, d, wl, v, last, warm, best, trial, diag, toAll, nb } = this;
+    const an = A * this.norm, an2 = A2 * this.norm, tb = this.tb;
+    const vHi = an * (1 - tb), vLo = -an * (1 + tb), rHi = an2 * (1 - tb), rLo = -an2 * (1 + tb);
+    const tol = TOL * (A < A2 ? A : A2);
+    const o = ch * nb;
+    for (let b = 0; b < nb; b++) {
+      const l = last[o + b];
+      warm[b] = v[b] = wl[b] === 0 ? 0 : l > vHi ? vHi : l < vLo ? vLo : l;
+    }
+    const l0 = this.lastAll[ch];
+    const R0 = l0 > rHi ? rHi : l0 < rLo ? rLo : l0;
+    let err = this.newtonArrow(R0, A, pz, qz, A2, tol);
+    if (!(err < tol)) {
+      for (let b = 0; b < nb; b++) if (wl[b] !== 0) v[b] = this.root(wl[b] * (p[b] + d[b] * R0), wl[b] * d[b], A, warm[b]);
+      err = this.newtonArrow(R0, A, pz, qz, A2, tol);
+    }
+    if (!(err < tol)) {
       best.set(v);
-      let bestR = R, bestErr = err, hi = rHi, lo = rLo;
-      R = R0;
-      for (let n = 0; n < NEWTON_STEPS + BISECT_STEPS; n++) {
+      let bestR = this.R, hi = rHi, lo = rLo, R = R0;
+      for (let n = 0; n < NESTED_STEPS && hi - lo > tol; n++) {
         for (let b = 0; b < nb; b++) trial[b] = wl[b] === 0 ? 0 : this.root(wl[b] * (p[b] + d[b] * R), wl[b] * d[b], A, warm[b]);
         const e = this.evalArrow(trial, R, A, pz, qz, A2);
-        if (e < bestErr) {
-          bestErr = e;
+        if (e < err) {
+          err = e;
           bestR = R;
           best.set(trial);
         }
         const eA = this.resAll;
-        if (e < EPS || !(eA === eA)) break;
+        if (e < tol || !(eA === eA)) break;
         if (eA > 0) hi = R;
         else lo = R;
-        let next = NaN;
-        if (n < NEWTON_STEPS) {
-          let schur = this.diagAll;
-          for (let b = 0; b < nb; b++) if (wl[b] !== 0) schur -= (toAll[b] * (diag[b] - 1)) / diag[b];
-          next = R - eA / schur;
-        }
+        let schur = this.diagAll;
+        for (let b = 0; b < nb; b++) if (wl[b] !== 0) schur -= (toAll[b] * (diag[b] - 1)) / diag[b];
+        const next = R - eA / schur;
         R = next > lo && next < hi ? next : 0.5 * (lo + hi);
       }
       v.set(best);
-      R = bestR;
-      if (!(bestErr < Infinity)) {
+      this.R = bestR;
+      if (!(err < Infinity)) {
         v.fill(0);
-        R = 0;
+        this.R = 0;
       }
     }
     for (let b = 0; b < nb; b++) last[o + b] = v[b];
-    this.lastAll[ch] = R;
-    return R;
+    this.lastAll[ch] = this.R;
+    return this.R;
   }
 }
