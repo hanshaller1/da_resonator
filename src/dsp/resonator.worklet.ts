@@ -157,6 +157,8 @@ import {
   BAND_FILTER_RES_SHIFT,
   DYN_SRC_BAND,
   FILTER_ENV_OCT,
+  LOOP_CEIL_STEPS,
+  LOOP_DRIVE_STEPS,
   DYN_SRC_IN,
   SPREAD_CLASSIC_DB,
   TAP_BAND0,
@@ -164,6 +166,7 @@ import {
   TAP_OUT,
   TAP_RES_OUT,
 } from '../shared/paramdefs/modules';
+import { DriveLoop } from './driveLoop';
 import { bandFilterLevels, bandFilterOpen } from './modules/bandFilter';
 import { filterKeyCutoff } from './modules/filter';
 import type { ModConfig } from '../shared/mod/rules';
@@ -209,6 +212,7 @@ const FBALL_CLIP_INV = 1 / FBALL_CLIP_L;
 const COMMON_CLIP_L = 1.0; // common feedback route: limit of the summed return
 const COMMON_CLIP_INV = 1 / COMMON_CLIP_L;
 const COMMON_D_MAX = 0.9; // common route: largest instantaneous loop gain the delay-free solve accepts
+const LOOP_EVEN_BIAS = 0.3; // EVEN: offset of the DRIVE shape (even harmonics)
 const TOL_DETUNE = 0.01; // ±0.5…1.5 % at analog = 1
 const TOL_Q = 0.05;
 const DRIFT_AMT = 0.0015;
@@ -458,6 +462,19 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private tA3 = new Float64Array(NB);
   private tW = new Float64Array(NB);
   private envF = new Float64Array(2);
+  // DRIVE and CEILING of the loops (dsp/driveLoop.ts); 0 = off: the limiters above. Glides between the steps.
+  private readonly loops = new DriveLoop(NB);
+  private iLoop = ['reso.drive', 'reso.ceil', 'reso.allDrive', 'reso.allCeil'].map((id) => paramIndex(id));
+  private iEven = paramIndex('reso.even');
+  private iTapBand = paramIndex('reso.tapBand');
+  private iTapCommon = paramIndex('reso.tapCommon');
+  private iTapAll = paramIndex('reso.tapAll');
+  private loopCur = new Float64Array([0, 1, 0, 1]); // drive, ceiling of the band loops, then of FB ALL
+  private loopTgt = new Float64Array([0, 1, 0, 1]);
+  private loopA = 0;
+  private bandPost = false; // BAND takes the band after its fader
+  private commonPre = false; // COMMON takes the bands before their faders
+  private allPre = false; // FB ALL takes the bands before their faders
   // toggles (ramped 0..1); Feedback All per channel
   private fbOnCur = new Float64Array(2);
   private fbOnTgt = new Float64Array(2);
@@ -790,6 +807,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.bfModulated = false;
     for (let j = 0; j < this.bandFilterModSlots.length; j++) this.bfModulated ||= m[this.bandFilterModSlots[j]] === 1;
     this.lyrResA = fastSub;
+    this.loopA = slowSub;
   }
 
   /** FB function keys: fade every slot's wobble depth towards held / released; true while one moves */
@@ -1164,6 +1182,17 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.pSpread = p[this.iProto[4]] >= 0.5;
     this.pNotch = p[this.iProto[5]] >= 0.5;
     this.pNoise = p[this.iProto[6]] >= 0.5;
+    this.bandPost = p[this.iTapBand] >= 0.5;
+    this.commonPre = p[this.iTapCommon] < 0.5;
+    this.allPre = p[this.iTapAll] < 0.5;
+    this.loops.setBias(p[this.iEven] >= 0.5 ? LOOP_EVEN_BIAS : 0);
+    for (let j = 0; j < 4; j++) {
+      const steps = j & 1 ? LOOP_CEIL_STEPS : LOOP_DRIVE_STEPS;
+      const v = steps[clamp(Math.round(p[this.iLoop[j]]), 0, steps.length - 1)];
+      this.loopTgt[j] = v;
+      // to and from OFF there is no way in between; the steps glide (updateCoefs)
+      if (snap || v === 0 || this.loopCur[j] === 0) this.loopCur[j] = v;
+    }
     this.knobMode = resKnobMode(p[this.iKnob]);
     this.knobCurve = clamp(Math.round(p[this.iCurve]), 0, 3);
     const w = clamp(Math.round(p[this.iWeight]), 0, 2);
@@ -1228,6 +1257,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     this.faDcY.fill(0);
     this.faRet.fill(0);
     this.envF.fill(0);
+    this.loops.reset();
     this.yBuf.fill(0);
     this.dPk.fill(0);
     this.dGr.fill(0);
@@ -1244,6 +1274,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private updateCoefs(advanceDrift = true) {
     const fs = this.fs;
     const an = this.gCur[S_ANALOG];
+    for (let j = 0; j < 4; j++) this.loopCur[j] += (this.loopTgt[j] - this.loopCur[j]) * this.loopA;
     // RESONANCE knob through its curve; per band weighted. RES mode shifts RES, FEEDBACK mode scales feedback,
     // FOCUS sweeps a RES spotlight through the bands (no band weighting).
     const knob = resKnobShape(this.gCur[S_RESOFF], this.knobCurve);
@@ -1378,6 +1409,9 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     const fbMode = this.knobMode === RES_KNOB_FEEDBACK;
     const knob = resKnobShape(tgt[S_RESOFF], this.knobCurve);
     const knobCur = resKnobShape(cur[S_RESOFF], this.knobCurve);
+    // BAND after the faders: the band dynamics move the loop gain too
+    const post = this.bandPost;
+    const drive = Math.max(this.loopCur[0], this.loopTgt[0]) || 1;
     let bandMemory = 0, wetGain = 0, wetTail = 0;
     for (let b = 0; b < NB; b++) {
       const factor = Math.max(Math.abs(this.bFbFactor[b]), fbMode
@@ -1388,10 +1422,12 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         const fb = Math.max(this.bFbCur[i], this.bFbTgt[i]) * factor;
         // COMMON couples all the band and fader gains. A local feedback amount cannot prove it stable.
         if (this.fbRoute !== 0 && fb > 0) return Infinity;
-        if (fb >= BAND_FB_EDGE) return Infinity;
+        if (fb >= BAND_FB_EDGE || (post && fb > 0 && this.dynLive)) return Infinity;
         const u = fb * BAND_FB_SLOPE;
         let loop = this.pBuild ? 1 - Math.pow(10, (-PROTO_TAPER_DB * u) / 20) + u * PROTO_TAPER_END : u;
         if (this.pSpread) loop *= 1 + PROTO_TOL * analog * Math.max(0, this.protoTol[i]);
+        loop *= drive;
+        if (post) loop *= Math.max(this.bGainCur[i], this.bGainTgt[i]);
         if (loop >= 1) return Infinity;
         const q = this.cLastQ[i];
         const f = this.cLastF[i];
@@ -1406,8 +1442,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       wetTail += tail;
     }
     const p = this.mod.eff;
-    const pre = this.mod.preFilter, post = this.mod.postFilter;
-    const preGain = pre.silenceGain(p), postGain = post.silenceGain(p);
+    const pre = this.mod.preFilter, postF = this.mod.postFilter;
+    const preGain = pre.silenceGain(p), postGain = postF.silenceGain(p);
     const outGain = Math.max(cur[S_OUT], tgt[S_OUT]);
     const spread = Math.max(Math.abs(cur[S_SPREAD]), Math.abs(tgt[S_SPREAD]));
     const panGain = SQRT2 * Math.cos(QUARTER_PI * (1 - spread));
@@ -1416,13 +1452,13 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     const noise = NOISE_FLOOR + NOISE_ANALOG * analog * (this.pNoise ? PROTO_NOISE_X : 1);
     const inGain = Math.max(cur[S_IN], tgt[S_IN]);
     // Samples within the input tolerance can still be audible after a large gain or resonant boost.
-    const drive = analog > 0.5 ? 32 : 1;
-    const signalBound = postGain * (noise * wetGain * wet + inputPeak * preGain * (dry + drive * inGain * wetGain * wet));
+    const inDrive = analog > 0.5 ? 32 : 1;
+    const signalBound = postGain * (noise * wetGain * wet + inputPeak * preGain * (dry + inDrive * inGain * wetGain * wet));
     if (!(signalBound < SILENT_OUTPUT * 0.5)) return Infinity;
     const notch = this.notchD !== 0 || (this.pNotch && knob < 0);
     let notchTail = 0;
     if (notch) for (let i = 0; i < NS; i++) notchTail += Math.abs(this.nC1[i]) + Math.abs(this.nC2[i]);
-    const filterTail = pre.silenceTail() * preGain * (dry + drive * inGain * wetGain * wet) + post.silenceTail();
+    const filterTail = pre.silenceTail() * preGain * (dry + inDrive * inGain * wetGain * wet) + postF.silenceTail();
     if (!(signalBound + postGain * (filterTail + wetTail * Math.max(1, wet) + notchTail * wetGain * wet) < SILENT_OUTPUT)) return Infinity;
     if (this.dynLive) {
       if (this.dCorr > SETTLE_EPS) return Infinity;
@@ -1435,7 +1471,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     const dynMemory = this.dynLive ? (this.dRingLen * DYN_SUB) / this.fs : 0;
     const efMemory = this.mod.hasActiveFollowers() ? (EF_DELAY_MAX_MS + EF_HOLD_MAX_MS) * 0.001 + (2 * MAX_BLOCK) / this.fs : 0;
     const notchMemory = notch ? (4 * NB * PROTO_NOTCH_Q1) / (Math.PI * BAND_FREQS[0]) : 0;
-    return MIN_QUIET_SEC + bandMemory + pre.silenceMemory(p) + post.silenceMemory(p) + notchMemory + dynMemory + efMemory;
+    return MIN_QUIET_SEC + bandMemory + pre.silenceMemory(p) + postF.silenceMemory(p) + notchMemory + dynMemory + efMemory;
   }
 
   private enterSleep() {
@@ -1492,6 +1528,161 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         this.meterCount = 0;
       }
     }
+  }
+
+  /**
+   * One channel of the bands for one sample while DRIVE is on, for the band loops, for Feedback All or for both.
+   * x = input of all bands, gAll = loop gain of Feedback All. A loop without DRIVE keeps its limiter: such bands
+   * are linear in what is fed back, so only the driven part needs the solver. With DRIVE the loops take the bands
+   * at their full level (no tap level), so DRIVE 1 is about the loop gain of a narrow band at any RES.
+   * Writes the states and yBuf; returns true when a loop limits.
+   */
+  private drivenBands(ch: number, x: number, gAll: number, nlDamp: number): boolean {
+    const { cA1, cA2, cA3, cK, cG, ic1, ic2, yPrev, env, envRel, fbgA, fgA, tapA, tP, tB, tA1, tA2, tA3, tW, loops, loopCur, yBuf } = this;
+    const { p, d, wl, wa, v } = loops;
+    const common = this.fbRoute !== 0;
+    const bandsDriven = loopCur[0] > 0, allDriven = loopCur[2] > 0;
+    const pre = common ? this.commonPre : !this.bandPost;
+    const allPre = this.allPre, pLoop = this.pLoop;
+    const A = loopCur[1], z = bandsDriven ? loopCur[0] / A : 0;
+    const A2 = loopCur[3];
+    let sWP = 0, sWB = 0;
+    for (let b = 0; b < NB; b++) {
+      const i = b * 2 + ch;
+      const k = cK[i];
+      let a1 = cA1[i], a2 = cA2[i], a3 = cA3[i];
+      const c1 = ic1[i], c2 = ic2[i];
+      const ypa = Math.abs(yPrev[i]);
+      let e = env[i] * envRel;
+      if (ypa > e) e = ypa;
+      env[i] = e;
+      if (nlDamp > 0) {
+        const y2 = e * e;
+        const g = cG[i];
+        const ke = k + (nlDamp * y2) / (1 + 0.25 * y2);
+        a1 = 1 / (1 + g * (g + ke));
+        a2 = g * a1;
+        a3 = g * a2;
+      }
+      const B = k * a2;
+      const P = k * (a1 * c1 - a2 * c2) + B * x;
+      let w = pre ? fbgA[i] : fbgA[i] * fgA[i];
+      if (common && !bandsDriven) w *= tapA[i];
+      tP[b] = P;
+      tB[b] = B;
+      tA1[b] = a1;
+      tA2[b] = a2;
+      tA3[b] = a3;
+      tW[b] = w;
+      if (common) {
+        sWP += w * P;
+        sWB += w * B;
+      }
+    }
+    // y = p + d · r with r = what Feedback All adds (and, driven, the band returns); loops with a limiter are folded in
+    let sc = 0, D = 0;
+    if (common && !bandsDriven) {
+      const ef = this.envF[ch], ul = ef * COMMON_CLIP_INV;
+      sc = pLoop ? protoLoopGain(ef) : 1 / Math.sqrt(1 + ul * ul);
+      D = sc * sWB;
+      if (D > COMMON_D_MAX) {
+        sc *= COMMON_D_MAX / D;
+        D = COMMON_D_MAX;
+      }
+    }
+    let hot = common && !bandsDriven && sc < 0.8;
+    // tone low pass of Feedback All: out = a · in + rest
+    const lpA = this.faLpA, rest = (1 - lpA) * this.faLp[ch];
+    let sAP = 0, sAB = 0;
+    for (let b = 0; b < NB; b++) {
+      const i = b * 2 + ch;
+      let P = tP[b], B = tB[b];
+      const w = tW[b];
+      if (!bandsDriven) {
+        if (common) {
+          // u = x + r + sc · Σ w·y, solved for u
+          const m = B / (1 - D);
+          P += sc * sWP * m;
+          B = m;
+          wl[b] = 0;
+        } else {
+          const wm = w < 0 ? -w : w;
+          let ge = 0;
+          if (wm > 1e-6) {
+            const u = wm * env[i] * BAND_CLIP_INV;
+            const g = pLoop ? protoLoopGain(w * yPrev[i]) : 1 / Math.sqrt(1 + u * u);
+            if (g < 0.8 && wm > HOT_LOOP_GAIN) hot = true;
+            ge = w * g;
+            if (B * ge > COMMON_D_MAX) ge = COMMON_D_MAX / B;
+          }
+          const m = 1 / (1 - B * ge);
+          P *= m;
+          B *= m;
+          wl[b] = ge; // the fed-back share, for the input of the filter below
+        }
+      } else wl[b] = w * z;
+      p[b] = P;
+      d[b] = B;
+      if (allDriven) {
+        const a = allPre ? 1 : fgA[i];
+        wa[b] = a;
+        sAP += a * P;
+        sAB += a * B;
+      }
+    }
+    const z2 = allDriven ? (loopCur[2] / A2) * gAll : 0;
+    let R = 0; // return of Feedback All (COMMON: of both)
+    if (bandsDriven && common) {
+      R = z2 !== 0
+        ? loops.solveCommonAll(ch, z * sWP, z * sWB, A, z2 * (lpA * sAP + rest), z2 * lpA * sAB, A2)
+        : loops.solveCommon(ch, z * sWP, z * sWB, A);
+      if (Math.abs(z * (sWP + sWB * R)) > 0.9) hot = true;
+    } else if (bandsDriven) {
+      if (z2 !== 0) R = loops.solveBandsAll(ch, A, z2 * rest, z2 * lpA, A2);
+      else loops.solveBands(ch, A);
+    } else if (z2 !== 0) R = loops.solveAll(ch, z2 * (lpA * sAP + rest), z2 * lpA * sAB, A2);
+
+    const ownLoop = bandsDriven && !common;
+    let F = 0, faIn = 0;
+    for (let b = 0; b < NB; b++) {
+      const i = b * 2 + ch;
+      const r = ownLoop ? v[b] + R : R;
+      const y = p[b] + d[b] * r;
+      let u = x + r;
+      if (!bandsDriven) u = common ? x + (r + sc * sWP) / (1 - D) : u + wl[b] * y;
+      else if (ownLoop && Math.abs(wl[b] * y) > 0.9) hot = true;
+      const c1 = ic1[i], c2 = ic2[i];
+      const v3 = u - c2;
+      const v1 = tA1[b] * c1 + tA2[b] * v3;
+      const v2 = c2 + tA2[b] * c1 + tA3[b] * v3;
+      const n1 = 2 * v1 - c1;
+      const n2 = 2 * v2 - c2;
+      if (!(Math.abs(n1) + Math.abs(n2) < 1e8) || !(y === y)) {
+        this.resetSlot(i);
+        loops.reset();
+        yBuf[i] = 0;
+        continue;
+      }
+      ic1[i] = n1;
+      ic2[i] = n2;
+      yPrev[i] = y;
+      yBuf[i] = y;
+      F += tW[b] * y;
+      if (allDriven) faIn += wa[b] * y;
+    }
+    if (common) {
+      // the limiter's envelope runs on, for the way back to OFF
+      const f = F < 0 ? -F : F, ef = this.envF[ch] * envRel;
+      this.envF[ch] = pLoop ? (f < 1e8 ? F : 0) : f > ef ? (f < 1e8 ? f : 0) : ef;
+    }
+    if (allDriven) {
+      const lp = lpA * faIn + rest;
+      this.faLp[ch] = lp === lp && lp < 1e8 && lp > -1e8 ? lp : 0;
+      this.faDcX[ch] = this.faLp[ch];
+      this.faDcY[ch] = 0;
+      if (Math.abs(z2 * lp) > 0.9) hot = true;
+    }
+    return hot;
   }
 
   process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
@@ -1596,6 +1787,11 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       const next = current + (gTgt[j] - current) * gA[j];
       if (!Object.is(next, current)) gMoving[gMovingCount++] = j;
     }
+    // DRIVE: OFF or on for the whole block (applyParams); the values glide in updateCoefs
+    const bandsDriven = this.loopCur[0] > 0, allDriven = this.loopCur[2] > 0;
+    const driven = bandsDriven || allDriven;
+    const bandPost = this.bandPost, commonPre = this.commonPre, allPre = this.allPre;
+    // FB ALL with DRIVE is solved together with the bands, so it cannot pass the input stage
     const pFaPre = this.pInput, noiseScale = this.pNoise ? PROTO_NOISE_X : 1;
     let lastAnalog: number | undefined;
     let satInv = 0, bias = 0, tb = 0, satNorm = 0, noiseAmp = 0, nlDamp = 0;
@@ -1777,12 +1973,16 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       }
 
       const pLoop = this.pLoop;
-      if (fbRoute === 0) {
-        /* --- BAND route: every band feeds back into itself, before its fader --- */
+      if (driven) {
+        /* --- DRIVE: the loops saturate the waveform, solved delay-free (Feedback All included) --- */
+        if (this.drivenBands(0, xL, gCur[S_FBALL] * fbOn0 * this.fbAllFactor, nlDamp)) hot = true;
+        if (this.drivenBands(1, xR, gCur[S_FBALLR] * fbOn1 * this.fbAllFactor, nlDamp)) hot = true;
+      } else if (fbRoute === 0) {
+        /* --- BAND route: every band feeds back into itself, before its fader (TAP POST: after it) --- */
         for (let b = 0; b < NB; b++) {
           for (let ch = 0; ch < 2; ch++) {
             const i = b * 2 + ch;
-            const fbg = fbgA[i];
+            const fbg = bandPost ? fbgA[i] * fgA[i] : fbgA[i];
             const fbMag = fbg < 0 ? -fbg : fbg;
             const x = ch === 0 ? xL : xR;
             const k = cK[i];
@@ -1815,6 +2015,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
             // delay-free solve: y = k*v1 = P + B*v0, v0 = x + ge*y
             const B = k * a2;
             const P = k * (a1 * c1 - a2 * c2);
+            if (bandPost && B * ge > COMMON_D_MAX) ge = COMMON_D_MAX / B; // a raised fader, like the common route
             const y = (P + B * x) / (1 - B * ge);
             const v0 = x + ge * y;
             const v3 = v0 - c2;
@@ -1859,7 +2060,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
             }
             const P = k * (a1 * c1 - a2 * c2);
             const B = k * a2;
-            const w = fbgA[i] * fgA[i] * tapA[i];
+            const w = commonPre ? fbgA[i] * tapA[i] : fbgA[i] * fgA[i] * tapA[i];
             tP[b] = P;
             tB[b] = B;
             tA1[b] = a1;
@@ -1916,8 +2117,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
         const iL = b * 2, iR = iL + 1;
         let yL = yBuf[iL] * fgA[iL];
         let yR = yBuf[iR] * fgA[iR];
-        faInL += yL * tapA[iL];
-        faInR += yR * tapA[iR];
+        faInL += (allPre ? yBuf[iL] : yL) * tapA[iL];
+        faInR += (allPre ? yBuf[iR] : yR) * tapA[iR];
         // resonance makeup (after the band's own loop, outside the feedback loops so their
         // self-oscillation edge does not move with resonance)
         if (glide) {
@@ -1978,7 +2179,10 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       const faG0 = gCur[S_FBALL] * fbOn0 * this.fbAllFactor;
       const faG1 = gCur[S_FBALLR] * fbOn1 * this.fbAllFactor;
       const lpA = faLpA;
-      {
+      if (allDriven) {
+        // already in this sample (drivenBands)
+        faRet[0] = faRet[1] = 0;
+      } else {
         faLp[0] += (faInL - faLp[0]) * lpA;
         faLp[1] += (faInR - faLp[1]) * lpA;
         // DC blocker

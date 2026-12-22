@@ -31,6 +31,7 @@ import {
   macroMorphParams,
   macroParams,
   resoParams,
+  resoParams2,
   routeParams,
   bandFilterParams,
   bandFilterParams2,
@@ -181,6 +182,8 @@ for (let n = 1; n <= NUM_EFS; n++) addModule(`ef${n}`, 'ef', efParams2(n));
 addModule('morph', 'macro', macroMorphParams());
 addModule('dyn', 'dyn', dynParams2());
 addModule('filterBand', 'filter', bandFilterParams2());
+// added on 2026-12-22: drive, ceiling and tap of the feedback loops
+addModule('reso', 'resonator', resoParams2());
 
 export const NUM_PARAMS = PARAMS.length;
 

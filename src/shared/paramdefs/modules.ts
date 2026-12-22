@@ -358,6 +358,31 @@ export function resoParams(): ParamDef[] {
   ];
 }
 
+/**
+ * DRIVE and CEILING of the feedback loops (added 2026-12-22). OFF = the limiter as before; from 0.5 up the loop
+ * saturates the waveform: return = ceiling · tanh(drive · loop gain · x / ceiling), solved delay-free.
+ */
+export const LOOP_DRIVE_STEPS = [0, 0.5, 1, 2, 4, 8, 16] as const;
+export const LOOP_DRIVES = ['Off', '0.5', '1', '2', '4', '8', '16'] as const;
+export const LOOP_CEIL_STEPS = [0.25, 0.5, 1, 2, 4] as const;
+export const LOOP_CEILS = ['0.25', '0.5', '1', '2', '4'] as const;
+/** where a feedback path takes the bands: before the fader (and the band dynamics) or after them */
+export const FB_TAPS = ['Pre', 'Post'] as const;
+/** defaults = the sound before these params: no drive, BAND before the fader, COMMON and FB ALL after it */
+export function resoParams2(): ParamDef[] {
+  const fixed = (d: ParamDef): ParamDef => ({ ...d, modulatable: false });
+  return [
+    fixed(discrete('reso.drive', 'Feedback Drive', 'DRIVE', LOOP_DRIVES, 0)),
+    fixed(discrete('reso.ceil', 'Feedback Ceiling', 'CEIL', LOOP_CEILS, 2)),
+    fixed(discrete('reso.allDrive', 'FB All Drive', 'DRV·A', LOOP_DRIVES, 0)),
+    fixed(discrete('reso.allCeil', 'FB All Ceiling', 'CEIL·A', LOOP_CEILS, 2)),
+    fixed(discrete('reso.even', 'Feedback Even Harmonics', 'EVEN', PROTO_SWITCH, 0)),
+    fixed(discrete('reso.tapBand', 'Feedback Tap (Band)', 'TAP·B', FB_TAPS, 0)),
+    fixed(discrete('reso.tapCommon', 'Feedback Tap (Common)', 'TAP·C', FB_TAPS, 1)),
+    fixed(discrete('reso.tapAll', 'FB All Tap', 'TAP·A', FB_TAPS, 1)),
+  ];
+}
+
 /* ---------- modulation route depths (route slots) ---------- */
 export function routeParams(slot: number): ParamDef[] {
   return [cont(`route${slot}.depth`, `Route ${slot + 1} Depth`, 'DEPTH', -1, 1, 0)];
