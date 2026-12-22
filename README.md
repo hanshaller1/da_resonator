@@ -151,7 +151,7 @@ Stand nach dem DSP-Durchgang vom 16.10.2026, siehe `docs/dsp-durchgang-2026-10-1
     So klingt FB ALL wie in da_filta, das dort keinen Filter hat. Ab Werk steht TONE auf 6 kHz.
   - Der Rechenweg steht in `src/dsp/driveLoop.ts`. Alle Werte ab Werk klingen bitgleich zu 1.1.1.
   - Am meisten rechnet BAND zusammen mit FB ALL, beide mit DRIVE: in Chrome rund 9 bis 16 % eines Kerns, je nach Zahl der
-    Bänder mit FB (seit 1.2.2 rund ein Fünftel weniger als vorher). COMMON braucht weniger als halb so viel.
+    Bänder mit FB (seit 1.2.2 rund 10 bis 20 % weniger als vorher). COMMON braucht weniger als halb so viel.
 - Alle Einstellungen werden im Preset gespeichert und nicht moduliert.
 
 ### Pre- und Post-Filter: KEY, ENV, SPREAD
