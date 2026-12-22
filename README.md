@@ -147,6 +147,8 @@ Stand nach dem DSP-Durchgang vom 16.10.2026, siehe `docs/dsp-durchgang-2026-10-1
     viermal lauterer Eingang bei einem Viertel des Pegels. Bei 4 den OUTPUT zurücknehmen, sonst begrenzt der Ausgang.
   - EVEN: leicht unsymmetrische Sättigung mit geraden Obertönen, für beide Schleifen, nur mit DRIVE.
   - Mit DRIVE wirkt LOOP (Prototype) in dieser Schleife nicht, und FB ALL läuft nicht durch INPUT.
+  - TONE filtert auch die Schleife von FB ALL mit DRIVE. Ganz aufgedreht (20 kHz) ist sie ungefiltert, seit 1.2.1:
+    So klingt FB ALL wie in da_filta, das dort keinen Filter hat. Ab Werk steht TONE auf 6 kHz.
   - Der Rechenweg steht in `src/dsp/driveLoop.ts`. Alle Werte ab Werk klingen bitgleich zu 1.1.1.
 - Alle Einstellungen werden im Preset gespeichert und nicht moduliert.
 

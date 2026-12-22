@@ -64,7 +64,7 @@ export function buildLoopPage(p: ParamStoreAPI): HTMLElement {
     row('TAP', tap('reso.tapAll', 'FB ALL takes the bands', 'the faders only mix, the loop stays', 'the faders shape the loop')),
     row('DRIVE', paramButtons(p, 'reso.allDrive', DRIVE_ITEMS, 'Drive of Feedback All')),
     row('CEIL', paramButtons(p, 'reso.allCeil', CEIL_ITEMS, 'Ceiling of Feedback All')),
-    h('p', { class: 'cfg-note' }, 'FB ALL is switched on in the right column, with AMT and TONE.'),
+    h('p', { class: 'cfg-note' }, 'FB ALL is switched on in the right column, with AMT and TONE. With DRIVE, TONE at 20 kHz leaves its loop unfiltered.'),
   );
   const help = card(
     'How it works',

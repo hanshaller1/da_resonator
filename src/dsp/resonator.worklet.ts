@@ -217,6 +217,9 @@ const DRIVE_REF = 0.4; // ANALOG drive: peak level that keeps its level at every
 const FBALL_MAX = FB_ALL_LOOP_MAX; // Feedback-All loop gain at amount = 1 (self-oscillation from amount ≈ 0.75 with faders at 0 dB)
 const FBALL_CLIP_L = 0.7; // Feedback-All return limit
 const FBALL_CLIP_INV = 1 / FBALL_CLIP_L;
+// TONE of Feedback All with DRIVE: a one-pole turns the phase of the delay-free loop even at 20 kHz, which moves
+// the pitches the bands lock to. The top of TONE's range takes it out of the loop, at 20 kHz completely.
+const TONE_OPEN_LN = Math.log(16000), TONE_MAX_LN = Math.log(20000);
 const COMMON_CLIP_L = 1.0; // common feedback route: limit of the summed return
 const COMMON_CLIP_INV = 1 / COMMON_CLIP_L;
 const COMMON_D_MAX = 0.9; // common route: largest instantaneous loop gain the delay-free solve accepts
@@ -535,6 +538,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
   private faDcY = new Float64Array(2);
   private faRet = new Float64Array(2);
   private faLpA = 0;
+  private faLpDriven = 0; // the same with DRIVE
   private lastTone: number | undefined;
   private dcR: number;
 
@@ -1361,6 +1365,8 @@ class ResonatorProcessor extends AudioWorkletProcessor {
       this.lastTone = tone;
       const fc = Math.min(Math.exp(tone), fMax);
       this.faLpA = 1 - Math.exp((-2 * Math.PI * fc) / fs);
+      const open = clamp((tone - TONE_OPEN_LN) / (TONE_MAX_LN - TONE_OPEN_LN), 0, 1);
+      this.faLpDriven = this.faLpA + (1 - this.faLpA) * open;
     }
   }
 
@@ -1600,7 +1606,7 @@ class ResonatorProcessor extends AudioWorkletProcessor {
     }
     let hot = common && !bandsDriven && sc < 0.8;
     // tone low pass of Feedback All: out = a · in + rest
-    const lpA = this.faLpA, rest = (1 - lpA) * this.faLp[ch];
+    const lpA = this.faLpDriven, rest = (1 - lpA) * this.faLp[ch];
     let sAP = 0, sAB = 0;
     for (let b = 0; b < NB; b++) {
       const i = b * 2 + ch;
